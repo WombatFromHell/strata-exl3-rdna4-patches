@@ -14,6 +14,8 @@ git -C "$target" rev-parse --git-dir >/dev/null 2>&1 || {
 	exit 1
 }
 
+# Top-level NNNN-*.patch only, on purpose: subdirs like quarantines/ stay out of the series.
+# Do not make this recursive.
 # positional params, not an array: shfmt misparses [...] inside array literals.
 shopt -s nullglob
 set -- "$here"/[0-9][0-9][0-9][0-9]-*.patch

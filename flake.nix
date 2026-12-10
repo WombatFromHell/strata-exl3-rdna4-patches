@@ -158,6 +158,12 @@
       build = env;
       strata-src = srcPkg;
     };
+
+    # NixOS/home-manager consumers: nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
+    # then pkgs.strata-exl3 is the build closure (bin/ wrappers + src/).
+    overlays.default = final: prev: {
+      strata-exl3 = self.packages.${final.system}.build;
+    };
     apps.${system} = {
       default = {
         type = "app";
