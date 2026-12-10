@@ -14,6 +14,31 @@ base import `d5068a94c`) - different target, not replaced by this one. The serie
 with the evidence each switch carries), what stays opt-in with its quality notes, and the EXL3 tuned
 path whose startup wiring is phase 1 of the port's multi-phase implementation plan.
 
+## Build (nix)
+
+`flake.nix` pins its inputs through tack (`.tack/`, frozen in `.tack/pins.lock.json`; refresh
+deliberately with `tack update`): nixpkgs as a fixed flakehub tarball of the rolling
+nixos-unstable `0.1` alias, and `strata` as upstream Niko1221/Strata at base 3c18849d1 (fetch
+pin).
+
+`nix build <this-repo>` (or `.#build`) produces one closure:
+
+    result/src   the patched Strata repo: the pinned base with the whole series applied by
+                 apply.sh (git am -3) inside the derivation, .git history included
+    result/bin   strata-build plus wrappers for strata, strata-exl3 and the five exl3 test
+                 binaries (ROCm/HIP env baked in; STRATA_EXL3_BUILD_DIR picks the build dir)
+
+`packages.strata-src` exposes just the patched tree for consumers (e.g. a NixOS system flake).
+The wrappers run whatever a build produced in a checkout: `nix run <this-repo>#build` from an
+applied target (`./apply.sh <target-repo-dir>` first) creates `.venv`, installs the wheels,
+finds ROCm (system `/opt/rocm` or TheRock wheels in `.venv`; none for gfx1200/gfx1201 -> fail
+with a pointer to docs/AMD_HIP.md), then cmake/ninja builds `strata`, `strata-exl3` and the
+five exl3 test binaries. AMD-only, RDNA4 by default (`STRATA_HIP_ARCHS=gfx1100` overrides).
+Geometry knob: `STRATA_EXL3_GEOMETRY=qwen4` builds Qwen4-35B-A3B into `build-qwen4-exl3-hip`;
+unset/flash keeps the Qwen3.8-Flash-Next build. `nix develop` on the same flake exports the
+runtime env (ROCm libs, HIP vars) without building.
+
+
 ## apply.sh <target-repo-dir>
 
 Applies the whole series with `git am -3` onto a git checkout **at base commit `3c18849d1`** - e.g. a fresh

@@ -1,0 +1,25 @@
+{
+  "$declared": {
+    "nixpkgs": "https://flakehub.com/f/NixOS/nixpkgs/0.1.tar.gz",
+    "strata": "github:Niko1221/Strata?rev=3c18849d1ec6a9d737c05a691b0f339f502da6e5"
+  },
+  "nixpkgs": {
+    "type": "fixed",
+    "url": "https://api.flakehub.com/f/pinned/NixOS/nixpkgs/0.1.1137158+rev-f13cc2263db2091fb4650f8029eb334455cbde33/01a25959-bb69-7be1-8381-5e025fe0ab28/source.tar.gz?rev=f13cc2263db2091fb4650f8029eb334455cbde33&revCount=1137158",
+    "sha256": "sha256-9JlhfypzZAjTvgLbucE4L4lTAj3L1n3EG+BS/0Rv4yU=",
+    "unpack": "tarball"
+  },
+  "strata": {
+    "type": "github",
+    "owner": "Niko1221",
+    "repo": "Strata",
+    "rev": "3c18849d1ec6a9d737c05a691b0f339f502da6e5",
+    "narHash": "sha256-RO1rycqcjZyPavAkWxdVcDosZUG7YcWQEaFLQUWokkY=",
+    "lastModified": 1796742563,
+    "archive": {
+      "hash": "sha256-mqmJ5WKtMAmqhyOFM6ygVZpGfQ4og1ufgM/FgRDi1Oo=",
+      "outHash": "sha256-HfPD2nef/qo2tDjk0qi5Ry/inJozR5osk2IuUHOBzm0="
+    },
+    "public": true
+  }
+}

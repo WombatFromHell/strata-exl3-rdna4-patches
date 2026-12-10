@@ -1,0 +1,3 @@
+# .tack/default.nix is a tack-managed generated resolver: lint noise, not our code.
+# (statix reads this file; alejandra has no ignore config, so it gets formatted in place.)
+ignore = [".tack/*"]
