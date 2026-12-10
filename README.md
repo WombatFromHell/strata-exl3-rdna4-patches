@@ -41,8 +41,9 @@ commit (fetch pin; see [apply.sh](#applysh-target-repo-dir)).
 
     result/src   the patched Strata repo: the pinned base with the whole series applied by
                  apply.sh (git am -3) inside the derivation, .git history included
-    result/bin   strata-build plus wrappers for strata, strata-exl3 and the five exl3 test
-                 binaries (ROCm/HIP env baked in; STRATA_EXL3_BUILD_DIR picks the build dir)
+    result/bin   strata-build plus -wrapper-suffixed launchers for strata, strata-exl3 and the
+                 five exl3 test binaries (ROCm/HIP env baked in; STRATA_EXL3_BUILD_DIR picks
+                 the build dir)
 
 `packages.strata-src` exposes just the patched tree for consumers (e.g. a NixOS system flake).
 The wrappers run whatever a build produced in a checkout: `nix run <this-repo>#build` from an
@@ -62,6 +63,12 @@ path) and use:
 - `packages.<system>.strata-src` -- the patched Strata tree (pinned base + series applied by
   apply.sh, `.git` history included), read-only; point builds at it with
   `src = inputs.strata-exl3.packages.${system}.strata-src;`.
+- `packages.<system>.engines` -- pure-nix build of the three engines: `bin/{strata,strata-exl3,
+  strata-exl3-qwen4}` are real ELF binaries for gfx1200/gfx1201 (no checkout, no `.venv`, no
+  network). installCheck proves ELF + library resolution, not device execution -- the first run on
+  a real card is the acceptance test. `gpuTargets` is overridable via `.override`.
+- `packages.<system>.cli` (`strata-cli`) -- the `strata serve` UX without a checkout: the tree's
+  launcher on a nix python carrying its preflight deps.
 - `packages.<system>.build` (alias `default`) -- the closure above: `src/` plus `bin/` wrappers.
 - `apps.<system>`: `build` (or `default`) runs the runtime builder in whatever checkout you
   invoke it from; `style` is the lint gate (statix + alejandra + shfmt + shellcheck).
@@ -71,7 +78,9 @@ path) and use:
 NixOS/home-manager consumers can use the overlay instead of wiring packages by hand:
 
     nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
-    # -> pkgs.strata-exl3 is the `build` closure (bin/ wrappers + src/)
+    # -> pkgs.strata-exl3         dev closure (bin/ -wrapper launchers + src/)
+    # -> pkgs.strata-exl3-engines pure-nix ELF engines, canonical bin names
+    # -> pkgs.strata-exl3-cli     serve launcher on a nix python
 
 Pin movement is a maintainer act: `tack update strata` / `tack update nixpkgs`, then commit
 `.tack/pins.lock.json`.

@@ -126,11 +126,13 @@
       '';
 
     # Runtime wrappers for the binaries strata-build produces in a checkout: ROCm/HIP env from
-    # envSetup, build dir overridable (STRATA_EXL3_BUILD_DIR) for the qwen4 geometry.
+    # envSetup, build dir overridable (STRATA_EXL3_BUILD_DIR) for the qwen4 geometry. The
+    # -wrapper suffix keeps them clear of the engines' canonical bin names when both closures
+    # are installed together (overlay attrs strata-exl3 vs strata-exl3-engines).
     engineTools = pkgs.symlinkJoin {
       name = "strata-exl3-tools";
       paths = map (tool:
-        pkgs.writeShellScriptBin tool ''
+        pkgs.writeShellScriptBin "${tool}-wrapper" ''
           ${envSetup}
           buildDir="''${STRATA_EXL3_BUILD_DIR:-build-exl3-hip}"
           if [ ! -x "$PWD/$buildDir/${tool}" ]; then
@@ -140,6 +142,21 @@
           strata_rocm || echo "warning: no ROCm on this PC; ${tool} may find no devices" >&2
           exec "$PWD/$buildDir/${tool}" "$@"
         '') ["strata" "strata-exl3" "exl3_parity" "exl3_route_plan_test" "exl3_band8_store_test" "exl3_gemv_parity" "exl3_gpu_parity"];
+    };
+
+    # Serve python: exactly the launcher's serve-preflight probe (HANDOFF §4); tqdm/zstandard
+    # are bench/converter deps, not needed to serve.
+    py = pkgs.python3.withPackages (p: [p.jinja2 p.pyyaml p.regex p.psutil p.requests p.numpy p.pillow]);
+
+    # `strata serve` UX without a checkout: the tree's POSIX launcher (terminal/bin/strata,
+    # which honors $STRATA_PYTHON) on that python. The engines it spawns come from serve config.
+    cli = pkgs.writeShellApplication {
+      name = "strata-cli";
+      runtimeInputs = [pkgs.coreutils];
+      text = ''
+        export STRATA_PYTHON="${py}/bin/python3"
+        exec ${srcPkg}/terminal/bin/strata "$@"
+      '';
     };
 
     # One closure for consumers and `nix build`: result/src = the patched repo, result/bin =
@@ -157,12 +174,20 @@
       default = env;
       build = env;
       strata-src = srcPkg;
+      engines = pkgs.callPackage ./engines.nix {src = srcPkg;};
+      inherit cli;
     };
 
     # NixOS/home-manager consumers: nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
-    # then pkgs.strata-exl3 is the build closure (bin/ wrappers + src/).
+    # then, all three installable together without bin/ collisions:
+    #   pkgs.strata-exl3         dev closure: bin/ -wrapper launchers + src/
+    #   pkgs.strata-exl3-engines pure-nix ELF engines, canonical bin names (gpuTargets
+    #                            overridable via .override { gpuTargets = [...]; })
+    #   pkgs.strata-exl3-cli     serve launcher on a nix python, no checkout
     overlays.default = final: prev: {
-      strata-exl3 = self.packages.${final.system}.build;
+      strata-exl3 = env;
+      strata-exl3-engines = final.callPackage ./engines.nix {src = srcPkg;};
+      strata-exl3-cli = cli;
     };
     apps.${system} = {
       default = {
