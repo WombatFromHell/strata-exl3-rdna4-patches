@@ -1,0 +1,113 @@
+From 974410d41b5b9d5a7ed01a76984360028d9bd774 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:34:01 -0700
+Subject: [PATCH 001/118] exl3: strata-exl3 target skeleton (option-gated,
+ additive-only)
+
+Phase 1.1 of the EXL3-for-Qwen port. STRATA_BUILD_EXL3 option block in engine/CMakeLists.txt mirrors STRATA_BUILD_HY4 (OFF by default; CUDA/HIP guard) and delegates to the new cmake/exl3.cmake (include-file pattern per hy4_flash_gguf.cmake), which defines strata-exl3 over a minimal src/exl3/run/main.cpp (version + usage; refuses unknown flags like strata-hy4).
+
+The target-scoped STRATA_EXL3_QWEN4_35B option carries the geometry decision: OFF = Qwen3.8-Flash-Next (qwen4exp), ON = Qwen4-35B-A3B (qwen4_moe) via STRATA_QWEN4_35B=1 - the macro name is kept so the fork's sources compile unedited when they land in later slices. With STRATA_BUILD_EXL3 off nothing changes; the default strata binary is untouched.
+
+Gate on this machine (RX 9070, gfx1200/gfx1201): HIP configure + build green (ROCm wheel toolchain, Clang 22); strata-exl3 --version/--help OK and an unknown flag is refused with rc 2. CUDA not run here (no nvcc available). The artifact static lib lands in the next slice, kernels and tests after that.
+---
+ engine/CMakeLists.txt        | 15 ++++++++++++++
+ engine/cmake/exl3.cmake      | 13 ++++++++++++
+ engine/src/exl3/run/main.cpp | 38 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 66 insertions(+)
+ create mode 100644 engine/cmake/exl3.cmake
+ create mode 100644 engine/src/exl3/run/main.cpp
+
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 48265680a..75849ce0d 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -1013,6 +1013,21 @@ if(STRATA_BUILD_SPLIT)
+   add_subdirectory(src/split)
+ endif()
+ 
++# ---- strata-exl3: Qwen EXL3 safetensors trellis engine (src/exl3/run, CUDA or HIP) ----
++# OFF by default so existing CI presets stay unchanged; additive-only - the default strata binary is byte-identical
++# with this option off. Mirrors the STRATA_BUILD_HY4 pattern (option + backend guard); the target body lives in
++# cmake/exl3.cmake (include-file pattern, cf. hy4_flash_gguf.cmake). Weights: turboderp/ExLlamaV3 EXL3 safetensors
++# dirs (qwen4exp / qwen4_moe families), own loaders/kernels; dense linears re-quantize to Q8_0 at load via ggml
++# (wired when-needed inside cmake/exl3.cmake); experts need no ggml.
++option(STRATA_BUILD_EXL3 "Build strata-exl3: Qwen EXL3 safetensors trellis engine (CUDA or HIP)" OFF)
++if(STRATA_BUILD_EXL3)
++  if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
++    message(FATAL_ERROR "STRATA_BUILD_EXL3 requires STRATA_ENABLE_CUDA=ON or STRATA_ENABLE_HIP=ON")
++  endif()
++  option(STRATA_EXL3_QWEN4_35B "Compile the EXL3 engine for Qwen4-35B-A3B (qwen4_moe); off = Qwen3.8-Flash-Next (qwen4exp)" OFF)
++  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/exl3.cmake)
++endif()
++
+ # ---- strata-ling32: inclusionAI Ling-3.2-Air .strata v1.1 engine (src/ling32: 35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE, CUDA) ----
+ # OFF by default.  A standalone project (own zstd lookup, own tests): `cmake -S engine/src/ling32 -B build-ling32 -DLING32_CUDA=ON`, or turn this on to build it
+ # inside the engine tree (the CUDA targets also need -DLING32_CUDA=ON).  No existing target depends on it.
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+new file mode 100644
+index 000000000..346b5d9f6
+--- /dev/null
++++ b/engine/cmake/exl3.cmake
+@@ -0,0 +1,13 @@
++# cmake/exl3.cmake - strata-exl3: the Qwen EXL3 safetensors trellis engine (qwen4exp / qwen4_moe families).
++# Included by the root project when STRATA_BUILD_EXL3=ON (the option block in CMakeLists.txt mirrors
++# STRATA_BUILD_HY4). Pattern per cmake/hy4_flash_gguf.cmake. Slice 1.1 is the target skeleton only; the
++# artifact static lib (slice 1.2) and kernels + tests (slice 1.3, with upstream's EXCLUDE_FROM_ALL /
++# if(STRATA_BUILD_TESTS) split for test executables) land as additive blocks below.
++add_executable(strata-exl3 src/exl3/run/main.cpp)
++target_include_directories(strata-exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++
++# Geometry decision (INVENTORY.md §Geometry): target-scoped definitions, macro name kept so the fork's
++# sources compile unedited. OFF = Qwen3.8-Flash-Next (qwen4exp), ON = Qwen4-35B-A3B (qwen4_moe).
++if(STRATA_EXL3_QWEN4_35B)
++  target_compile_definitions(strata-exl3 PRIVATE STRATA_QWEN4_35B=1)
++endif()
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+new file mode 100644
+index 000000000..dbb454ffb
+--- /dev/null
++++ b/engine/src/exl3/run/main.cpp
+@@ -0,0 +1,38 @@
++// strata-exl3 - the Qwen EXL3 safetensors trellis engine (qwen4exp / qwen4_moe families), built under
++// upstream's option-gated program-target pattern (cf. strata-hy4). Phase 1.1 = skeleton: version + usage.
++// The artifact layer (slice 1.2) and kernels/run-path (1.3+) fill this in; fork sources are copied unedited
++// where possible. Like strata-hy4, the engine refuses a flag it does not know.
++#include <cstdio>
++#include <string>
++
++namespace {
++
++void printUsage() {
++    std::fputs(
++        "strata-exl3 - Qwen EXL3 safetensors trellis engine (skeleton)\n"
++        "\n"
++        "usage: strata-exl3 [--version | --help]\n"
++        "\n"
++        "The run-path (--exl3 DIR, sampling, MTP, peer options) lands with the Phase 2 port.\n",
++        stdout);
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++    for (int i = 1; i < argc; ++i) {
++        const std::string arg = argv[i];
++        if (arg == "--help" || arg == "-h") {
++            printUsage();
++            return 0;
++        }
++        if (arg == "--version") {
++            std::fputs("strata-exl3 (EXL3-for-Qwen port, Phase 1.1 skeleton)\n", stdout);
++            return 0;
++        }
++        std::fprintf(stderr, "strata-exl3: unknown argument '%s' - try --help\n", arg.c_str());
++        return 2;
++    }
++    std::fputs("strata-exl3: no run-path yet - the model interface lands in Phase 2 (see --help)\n", stderr);
++    return 1;
++}
+\ No newline at end of file
+-- 
+2.56.1
+

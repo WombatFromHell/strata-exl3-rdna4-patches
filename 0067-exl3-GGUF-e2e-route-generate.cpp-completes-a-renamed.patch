@@ -1,0 +1,121 @@
+From 5ce1efeaaa7d42f33931766b63e878a1c53a3281 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:37:23 -0700
+Subject: [PATCH 067/118] exl3: GGUF e2e route - generate.cpp completes a
+ renamed split shard from its metadata (native_shards_completed at the
+ --native resolution: candidates matched by declared split.no/split.count,
+ ordered 0-based for validate_split, original error re-thrown verbatim when
+ incomplete/ambiguous; strict gguf_split_paths untouched). Probe-verified on
+ Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with the ngram file as shard 2. Adds
+ .pi/port/gguf_peek.py (header parser: arch, split keys, type histogram,
+ nextn) and .pi/port/gguf-e2e.sh (preflight -> iq_pack native pack +
+ GGUF-exported tokenizer -> --pack/--native run -> blk.40.nextn.* MTP arm)
+
+---
+ .pi/PLAN.md                     |  29 ++++++
+ .pi/port/gguf-e2e.sh            | 117 ++++++++++++++++++++++++
+ .pi/port/gguf_peek.py           | 152 ++++++++++++++++++++++++++++++++
+ engine/src/program/generate.cpp |  78 +++++++++++++++-
+ 4 files changed, 375 insertions(+), 1 deletion(-)
+ create mode 100644 .pi/port/gguf-e2e.sh
+ create mode 100644 .pi/port/gguf_peek.py
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 6c63b9bcb..27a5cc625 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -3782,6 +3782,77 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
+ // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
+ static bool g_deterministic = false;
+ 
++// Completion for renamed shards.  A split model declares its set in metadata (split.count, and a 0-based
++// split.no per shard - validate_split wants no == position; GSQ-RCO's exporter writes both as UINT16), so a
++// later shard moved out of the llama.cpp -NNNNN-of-MMMMM name pattern - a PLE table extracted under its own
++// file name, say - can still complete the model.  Called only when gguf_split_paths threw for a missing
++// shard: every unfilled slot 0..n-1 must be matched by exactly one candidate header (--ple-gguf first, then
++// the preset's directory), shards are ordered by their declared split.no, and an incomplete or ambiguous set
++// re-throws the original error verbatim - a broken model still fails exactly as before.
++static std::vector<std::string> native_shards_completed(const std::string& preset, const std::string& ple_gguf,
++                                                        const std::string& original_error) {
++    const size_t at = preset.rfind("-of-");
++    auto bad = [&]() { throw std::runtime_error(original_error); };
++    if (at == std::string::npos || at < 6 || preset[at - 6] != '-' || preset.size() != at + 14 ||
++        preset.compare(at + 9, 5, ".gguf") != 0)
++        bad();
++    int n = 0;
++    for (int i = 0; i < 5; ++i) {
++        const char b = preset[at + 4 + i];
++        if (b < '0' || b > '9') bad();
++        n = n * 10 + (b - '0');
++    }
++    if (n < 2) bad();
++    std::map<int, std::string> by_no;   // declared split.no -> path
++    auto declared = [](const std::string& p, uint64_t n) -> int {
++        try {
++            const strata::GgufFile g(p);
++            const strata::MetaValue* count = g.get("split.count");
++            const strata::MetaValue* no = g.get("split.no");
++            if (!count || !no || count->u != n) return -1;
++            const int k = (int) no->u;
++            return (k >= 0 && k < (int) n) ? k : -1;
++        } catch (...) { return -1; }
++    };
++    auto add = [&](const std::string& p) {
++        const int k = declared(p, (uint64_t) n);
++        if (k < 0) return;
++        const auto it = by_no.find(k);
++        if (it != by_no.end() && it->second != p)
++            throw std::runtime_error("strata generate: two GGUF files claim shard " + std::to_string(k + 1) +
++                                     " of " + std::to_string(n) + " (" + it->second + " and " + p + ")");
++        by_no[k] = p;
++    };
++    for (int i = 1; i <= n; ++i) {
++        char num[8];
++        std::snprintf(num, sizeof num, "%05d", i);
++        std::string p = preset;
++        p.replace(at - 5, 5, num);
++        if (std::ifstream(p, std::ios::binary)) add(p);
++    }
++    if (!ple_gguf.empty() && std::ifstream(ple_gguf, std::ios::binary)) add(ple_gguf);
++    std::error_code ec;
++    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(preset).parent_path(), ec)) {
++        if (e.is_directory() || e.path().extension() != ".gguf") continue;
++        add(e.path().string());
++    }
++    if (by_no.size() != (size_t) n) bad();
++    std::vector<std::string> out(n);
++    for (const auto& [k, p] : by_no) {
++        out[k] = p;
++        char num[8];
++        std::snprintf(num, sizeof num, "%05d", k + 1);
++        std::string named = preset;
++        named.replace(at - 5, 5, num);
++        if (p != named)
++            std::fprintf(stderr, "strata generate: shard %d of %d completed from %s (its split.no/split.count "
++                                 "metadata; the file does not carry the -NNNNN-of-MMMMM name)\n",
++                         k + 1, n, p.c_str());
++    }
++    return out;
++}
++
++
+ #if defined(STRATA_USE_HIP) && defined(_WIN32)
+ static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
+ #else
+@@ -5532,7 +5603,12 @@ int main(int argc, char** argv) {
+         try {
+             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
+             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
+-            o.native_shards = strata::gguf_split_paths(o.native_preset);
++            try {
++                o.native_shards = strata::gguf_split_paths(o.native_preset);
++            } catch (const std::exception& ex) {
++                // a later shard renamed out of the name pattern still completes the model from its metadata
++                o.native_shards = native_shards_completed(o.native_preset, o.ple_gguf, ex.what());
++            }
+             // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
+             // with a message that says so, before anything else about the file is judged
+             {
+-- 
+2.56.1
+

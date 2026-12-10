@@ -1,0 +1,67 @@
+From ac355158d51005ac5f2a9de94c35b8b061b53501 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:50:33 -0700
+Subject: [PATCH 005/118] builder: app entries need type = "app"; track the
+ generated flake.lock (nix only sees git-tracked files)
+
+---
+ flake.lock | 25 +++++++++++++++++++++++++
+ flake.nix  | 10 ++++++++--
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+ create mode 100644 flake.lock
+
+diff --git a/flake.lock b/flake.lock
+new file mode 100644
+index 000000000..360eab7f8
+--- /dev/null
++++ b/flake.lock
+@@ -0,0 +1,25 @@
++{
++  "nodes": {
++    "nixpkgs": {
++      "locked": {
++        "lastModified": 1796087880,
++        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
++        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
++        "revCount": 1133805,
++        "type": "tarball",
++        "url": "https://api.flakehub.com/f/pinned/NixOS/nixpkgs/0.1.1133805%2Brev-c555305170f8bdcc9d420912c04cdf3d6d61d08c/01a23573-2b50-7ea0-a82e-dfd6fbc28342/source.tar.gz"
++      },
++      "original": {
++        "type": "tarball",
++        "url": "https://flakehub.com/f/NixOS/nixpkgs/0.1"
++      }
++    },
++    "root": {
++      "inputs": {
++        "nixpkgs": "nixpkgs"
++      }
++    }
++  },
++  "root": "root",
++  "version": 7
++}
+diff --git a/flake.nix b/flake.nix
+index 80db6977d..d70be0aae 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -85,8 +85,14 @@
+       inherit (apps) build;
+     };
+     apps.${system} = {
+-      default.program = "${pkgs.lib.getExe apps.build}";
+-      build.program = "${pkgs.lib.getExe apps.build}";
++      default = {
++        type = "app";
++        program = "${pkgs.lib.getExe apps.build}";
++      };
++      build = {
++        type = "app";
++        program = "${pkgs.lib.getExe apps.build}";
++      };
+     };
+   };
+ }
+-- 
+2.56.1
+

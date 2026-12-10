@@ -1,0 +1,460 @@
+From ca771b075ebc260678db65901771c6197271f10d Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:56:14 -0700
+Subject: [PATCH 112/118] feat(terminal): strata launch --model-path detects
+ EXL3 model dirs and assembles the run config
+
+S3/S4: exl3_dir.py recognizes a dir by config.json model_type (qwen4exp/qwen4_moe)
++ weight shards, resolves the engine from STRATA_EXL3_BIN or the checkout's build
+dirs (--version geometry probe, CMakeCache.txt fallback when the binary cannot run
+outside the ROCm env), and says plainly what to rebuild on a miss. Launch writes a
+normal run config (exe strata-exl3, backend hip, args --exl3 <dir>); tuning skips;
+--plan no longer claims an engine download. Green: 12/12 unit tests, --plan smoke
+on the turboderp dir. Open: in-tree strata-exl3 lacks --serve, so serving still
+needs the fork binary via STRATA_EXL3_BIN (slice 4.3 engine work).
+---
+ terminal/strata_cli/launch/runner.py        |  50 ++++-
+ terminal/strata_control/exl3_dir.py         | 102 +++++++++++
+ terminal/strata_control/models.py           |   3 +
+ terminal/tests/terminal/test_exl3_launch.py | 191 ++++++++++++++++++++
+ 4 files changed, 344 insertions(+), 2 deletions(-)
+ create mode 100644 terminal/strata_control/exl3_dir.py
+ create mode 100644 terminal/tests/terminal/test_exl3_launch.py
+
+diff --git a/terminal/strata_cli/launch/runner.py b/terminal/strata_cli/launch/runner.py
+index 784f6a78d..bbef779de 100644
+--- a/terminal/strata_cli/launch/runner.py
++++ b/terminal/strata_cli/launch/runner.py
+@@ -1306,12 +1306,32 @@ class Runner:
+                 self.notices.append(note)
+ 
+     # ---- 1. the engine
++    def exl3_model_dir(self) -> Path | None:
++        """The --model-path folder is an EXL3 model directory (its config.json names one of the port's geometries with shards beside it)."""
++        if not self.s.model_path:
++            return None
++        from strata_control import exl3_dir
++        path = Path(self.s.model_path).expanduser()
++        return path if exl3_dir.is_model_dir(path) else None
++
+     def ensure_engine(self) -> None:
+         if S.is_hy4_gguf(self.s):
+             from strata_control import hy4_flash
+             exe = hy4_flash.engine_path(self.s, self.catalog.src)
+             self.emit("engine", f"Using local hy4-flash engine: {exe}", 100)
+             return
++        d = self.exl3_model_dir()
++        if d is not None:                                    # an EXL3 folder on disk: the engine is a local build, never downloaded
++            from strata_control import exl3_dir
++            want = exl3_dir.model_type(d) or ""
++            try:
++                exe, note = exl3_dir.resolve(self.catalog.src, want)
++            except exl3_dir.Exl3Missing as e:
++                raise LaunchError(str(e), "", 2) from None
++            if note:
++                self.notices.append(note)
++            self.emit("engine", f"Using local strata-exl3 engine ({want}): {exe}", 100)
++            return
+         self.warn_wsl_amd()
+         shape = self.model_shape()
+         if shape:                                            # a Qwen4 model of its own shape: its engine is a separate component (strata_control/shape_engine.py)
+@@ -2001,6 +2021,19 @@ class Runner:
+     def ensure_model(self) -> Path:
+         s, cat = self.s, self.catalog
+         self.check_own_files()
++        d = self.exl3_model_dir()
++        if d is not None:                                    # an EXL3 folder on disk: the run config points a local build at it
++            from strata_control import exl3_dir
++            want = exl3_dir.model_type(d) or ""
++            try:
++                exe, _note = exl3_dir.resolve(self.catalog.src, want)
++            except exl3_dir.Exl3Missing as e:
++                raise LaunchError(str(e), "", 2) from None
++            path = cat.root / f"strata-exl3-{want}.json"
++            write_private(path, exl3_dir.config(d, exe))
++            self.emit("model", f"The EXL3 model {d.name} is ready.", 100)
++            return path
++
+         if S.is_hy4_gguf(s):
+             from strata_control import hy4_flash
+             hy4_flash.defaults(s, cat.computer(), cat.src)
+@@ -2406,11 +2439,13 @@ class Runner:
+         """"Use model files I already have": the fingerprint table says which catalog model the files are, and which folder holds them (the
+         person may have named the folder above it). When the person also named the model (--model), the files are never refused here: setup
+         takes the files of that model out of the folder by name, as it always did (0.1.45), and says what is wrong when it cannot."""
+-        from strata_control import models
++        from strata_control import exl3_dir, models
+         s = self.s
+         problem = models.own_path_problem(s.model_path)
+         if problem:                                          # before the engine or setup are touched, with the path as typed
+             raise LaunchError(problem[0], problem[1], 2)
++        if exl3_dir.is_model_dir(s.model_path):              # an EXL3 folder: the engine reads it directly, there is no catalog model to match
++            return
+         from strata_control import retired
+         if retired.folder_reason(models.absolute(s.model_path)):   # DeepSeek files: named, never used (strata_control/retired.py)
+             raise LaunchError(retired.own_files(models.absolute(s.model_path)), "", 2)
+@@ -2903,6 +2938,8 @@ class Runner:
+     def tuning_applies(self) -> bool:
+         """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
+         Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
++        if self.exl3_model_dir() is not None:                # the EXL3 route has no tuning settings
++            return False
+         if S.is_hy4_gguf(self.s):
+             return False
+         if self.is_qwen4():
+@@ -3547,6 +3584,7 @@ class Runner:
+             parts = [p for p in parts if p["kind"] not in ("mtp", "mmproj")]
+         gb = round(sum(p["gb"] for p in parts), 1)
+         engine, here = True, []
++        exl3_note = ""
+         try:
+             shape = self.model_shape()
+             if shape:
+@@ -3565,6 +3603,14 @@ class Runner:
+                 here = [str(i.get("version")) for i in report.get("installed") or [] if i.get("version")]
+         except Exception:                                    # noqa: BLE001 - the plan must not fail on this
+             pass
++        d = self.exl3_model_dir()
++        if d is not None:                                    # an EXL3 folder: the engine is a local strata-exl3 build, never downloaded; the component status above does not apply to it
++            from strata_control import exl3_dir
++            try:
++                exl3_dir.resolve(self.catalog.src, exl3_dir.model_type(d) or "")
++                engine, here = True, ["local build"]
++            except exl3_dir.Exl3Missing as e:
++                engine, here, exl3_note = False, [], str(e)
+         if gb < 0.05:
+             text = ("Nothing to download: your model files are used where they are." if st.own_files
+                     else "Nothing to download: the model is already on this computer.")
+@@ -3602,7 +3648,7 @@ class Runner:
+             text += (f" An engine ({', '.join(here[:3])}) is installed, but it did not pass Strata's check on this computer, so Strata looks for a working one "
+                      "first. `strata components engine` says why.")
+         elif not engine:
+-            text += " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
++            text += f" {exl3_note}" if exl3_note else " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
+         if intel:
+             text += " For the Intel card Strata builds the model's pack from your files itself, once; it takes a few minutes and downloads nothing."
+         return {"gb": gb, "parts": parts, "engine_missing": not engine and not here, "engine_usable": engine, "own_files": st.own_files, "text": text,
+diff --git a/terminal/strata_control/exl3_dir.py b/terminal/strata_control/exl3_dir.py
+new file mode 100644
+index 000000000..6a2abad88
+--- /dev/null
++++ b/terminal/strata_control/exl3_dir.py
+@@ -0,0 +1,102 @@
++"""EXL3 model folders on disk and the local strata-exl3 builds that read them.
++
++An EXL3 folder is a directory whose config.json names one of the port's geometries (model_type `qwen4exp` or `qwen4_moe`) with its weight
++shards beside it. There is no EXL3 component to download: the engine comes from this checkout (`nix run .#build`, geometry knob
++STRATA_EXL3_GEOMETRY) or from a path the person names (STRATA_EXL3_BIN). The folder's model_type must match the binary's geometry —
++`strata-exl3 --version` says which one it was built for.
++"""
++from __future__ import annotations
++
++import json
++import os
++import re
++import subprocess
++from pathlib import Path
++
++GEOMETRIES = ("qwen4exp", "qwen4_moe")                       # config.json model_type; the same names `--version` reports as geometry
++BUILD_DIRS = ("build-exl3-hip", "build-qwen4-exl3-hip")      # what `nix run .#build` leaves in the checkout, per geometry
++
++
++class Exl3Missing(RuntimeError):
++    """No strata-exl3 build fits the folder's geometry; the message says what to do about it."""
++
++
++def model_type(path) -> str | None:
++    """config.json's model_type when the folder is an EXL3 model directory (a geometry name with weight shards beside it), else None."""
++    try:
++        path = Path(str(path)).expanduser()
++        if not path.is_dir():
++            return None
++        with open(path / "config.json", encoding="utf-8") as f:
++            model_type = str(json.load(f).get("model_type") or "")
++        if model_type not in GEOMETRIES:
++            return None
++        return model_type if any(e.name.lower().endswith(".safetensors") for e in os.scandir(path)) else None
++    except (OSError, ValueError):
++        return None
++
++
++def is_model_dir(path) -> bool:
++    return model_type(path) is not None
++
++
++def geometry_of(exe) -> str | None:
++    """The geometry a strata-exl3 build was made for (its `--version` line), None when that cannot be read — an old build or no file."""
++    try:
++        p = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=30)
++    except (OSError, subprocess.TimeoutExpired, ValueError):
++        return None
++    m = re.search(r"geometry (\w+)", p.stdout or "")
++    return m.group(1) if m else None
++
++
++def _cache_geometry(exe: Path) -> str | None:
++    """The geometry a build directory was configured for, from its CMakeCache.txt — used when the binary itself cannot be run
++    (outside the ROCm env it fails to load its libraries before printing anything)."""
++    try:
++        text = (exe.parent / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
++    except OSError:
++        return None
++    m = re.search(r"^STRATA_EXL3_QWEN4_35B:BOOL=(ON|OFF)", text, re.M)
++    return ("qwen4_moe" if m.group(1) == "ON" else "qwen4exp") if m else None
++
++
++def resolve(src, want: str, *, env=None) -> tuple[Path, str | None]:
++    """(the strata-exl3 build for `want` geometry, a notice when one is used without being able to say its geometry).
++
++    STRATA_EXL3_BIN wins when set — a build that cannot report its geometry (older than the `--version` line) is used as named, a
++    readable mismatch is refused. Otherwise the checkout's build dirs are tried; nothing is downloaded."""
++    env = os.environ if env is None else env
++    named = (env.get("STRATA_EXL3_BIN") or "").strip()
++    # `nix run .#build` leaves the build dirs at the flake root — catalog.src is terminal/, so the checkout's folder above it; a manual cmake may put them beside src itself
++    candidates = [Path(named)] if named else [p / d / "strata-exl3" for p in (Path(src), Path(src).parent) for d in BUILD_DIRS]
++    for exe in candidates:
++        geometry = geometry_of(exe)
++        if geometry is None and Path(exe).is_file():
++            geometry = _cache_geometry(exe)                  # a build that cannot be run still says its geometry in the cache
++        if geometry == want:
++            return exe, None
++        if geometry is None and named and Path(named).is_file():
++            return exe, f"STRATA_EXL3_BIN does not report its geometry; using it as named for {want}."
++    if named:
++        raise Exl3Missing(f"STRATA_EXL3_BIN ({named}) is not a strata-exl3 build for {want} geometry. "
++                          "Point it at the build for this folder, or unset STRATA_EXL3_BIN to use the checkout's builds.")
++    knob = "STRATA_EXL3_GEOMETRY=qwen4 " if want == "qwen4_moe" else ""
++    raise Exl3Missing(f"No strata-exl3 build for {want} geometry was found in this checkout. Build one with "
++                      f"`{knob}nix run .#build` (docs/AMD_HIP.md), or set STRATA_EXL3_BIN to an existing build.")
++
++
++def config(model_dir, exe) -> dict:
++    """The run config for an EXL3 folder: the local engine program at `exe`, its folder as --exl3."""
++    d = Path(str(model_dir)).expanduser()
++    cfg = {
++        "cwd": ".",
++        "backend": "hip",
++        "gpu": [0],
++        "exe": str(exe),
++        "model_name": d.name,
++        "args": ["--exl3", str(d)],
++    }
++    if (d / "tokenizer").is_dir():
++        cfg["tokenizer"] = str(d / "tokenizer")
++    return cfg
+\ No newline at end of file
+diff --git a/terminal/strata_control/models.py b/terminal/strata_control/models.py
+index 0a2454a65..274dcd21f 100644
+--- a/terminal/strata_control/models.py
++++ b/terminal/strata_control/models.py
+@@ -935,6 +935,9 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
+                     "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
+                     "Nothing was downloaded or changed.")
+         if path.is_dir():
++            from strata_control import exl3_dir
++            if exl3_dir.is_model_dir(path):                  # an EXL3 folder: shards + config.json, read by the engine directly
++                return None
+             has_files = any(entry.name.lower().endswith((".gguf", ".strata")) for entry in os.scandir(path))
+             if not has_files and not _folders_with_models(path):
+                 return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
+diff --git a/terminal/tests/terminal/test_exl3_launch.py b/terminal/tests/terminal/test_exl3_launch.py
+new file mode 100644
+index 000000000..460358705
+--- /dev/null
++++ b/terminal/tests/terminal/test_exl3_launch.py
+@@ -0,0 +1,191 @@
++"""S3/S4: `strata launch --model-path <EXL3 folder>` finds the local strata-exl3 build and assembles the run config.
++
++An EXL3 folder is a directory whose config.json names one of the port's geometries (qwen4exp / qwen4_moe) with weight shards beside it.
++The engine is never downloaded: STRATA_EXL3_BIN when set, else the checkout's build dirs (`nix run .#build`). The folder's model_type
++must match the binary's `--version` geometry; a missing or mismatched build is said plainly before anything is touched.
++
++    python -m pytest tests/terminal/test_exl3_launch.py
++"""
++from __future__ import annotations
++
++import json
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++TERMINAL = Path(__file__).resolve().parents[2]
++if str(TERMINAL) not in sys.path:
++    sys.path.insert(0, str(TERMINAL))
++
++from strata_cli.launch import runner as R                      # noqa: E402
++from strata_cli.launch import settings as S                    # noqa: E402
++from strata_control import exl3_dir as X                       # noqa: E402
++from strata_control import models                              # noqa: E402
++
++
++def make_model_dir(root: Path, model_type: str, name: str = "Qwen4-35B-A3B-EXL3-test") -> Path:
++    d = root / name
++    d.mkdir(parents=True)
++    (d / "config.json").write_text(json.dumps({"model_type": model_type}), encoding="utf-8")
++    (d / "model-00001-of-00002.safetensors").write_bytes(b"shards")
++    return d
++
++
++def fake_exe(path: Path, geometry: str | None) -> Path:
++    """An executable printing the `--version` line a strata-exl3 build prints (None: a build older than the geometry line)."""
++    line = f"strata-exl3 (EXL3-for-Qwen port, geometry {geometry})" if geometry else "strata-exl3 (EXL3-for-Qwen port, slice 2.1b: options)"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(f"#!/bin/sh\necho '{line}'\n", encoding="utf-8")
++    path.chmod(0o755)
++    return path
++
++
++def runner_for(model_path: str, **kw) -> R.Runner:
++    r = object.__new__(R.Runner)
++    r.s = S.LaunchSettings(family=None, model_path=model_path, **kw)
++    r.emit = mock.Mock()
++    r.notices = []
++    r._own_checked = True                                     # check_own_files already ran: resolve_own_files is tested apart
++    return r
++
++
++class Detection(unittest.TestCase):
++    def test_an_exl3_folder_is_recognised_by_its_geometry(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            for geometry in ("qwen4_moe", "qwen4exp"):
++                d = make_model_dir(root, geometry, name=f"m-{geometry}")
++                self.assertTrue(X.is_model_dir(d), geometry)
++                self.assertEqual(X.model_type(d), geometry)
++
++    def test_anything_else_is_not(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            gguf = root / "gguf"
++            gguf.mkdir()
++            (gguf / "model.gguf").write_bytes(b"g")
++            empty = root / "empty"
++            empty.mkdir()
++            wrong = make_model_dir(root, "qwen3", name="wrong-type")
++            no_shards = root / "no-shards"
++            no_shards.mkdir()
++            (no_shards / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
++            for path in (gguf, empty, wrong, no_shards, root / "missing", root / "gguf" / "model.gguf"):
++                self.assertFalse(X.is_model_dir(path), str(path))
++                self.assertIsNone(X.model_type(path), str(path))
++
++
++class Probe(unittest.TestCase):
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_the_geometry_line_is_read(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            exe = fake_exe(Path(tmp) / "strata-exl3", "qwen4_moe")
++            self.assertEqual(X.geometry_of(exe), "qwen4_moe")
++
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_an_old_or_missing_build_says_nothing(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            old = fake_exe(Path(tmp) / "strata-exl3-old", None)
++            self.assertIsNone(X.geometry_of(old))
++            self.assertIsNone(X.geometry_of(Path(tmp) / "strata-exl3-gone"))
++
++
++class OwnPath(unittest.TestCase):
++    def test_an_exl3_folder_passes_the_own_files_check(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            d = make_model_dir(Path(tmp), "qwen4_moe")
++            self.assertIsNone(models.own_path_problem(str(d)))
++            empty = Path(tmp) / "empty"
++            empty.mkdir()
++            self.assertIsNotNone(models.own_path_problem(str(empty)))       # nothing else became acceptable
++
++
++class Resolution(unittest.TestCase):
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_the_checkout_build_matching_the_folder_is_used(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            src = Path(tmp)
++            fake_exe(src / X.BUILD_DIRS[0] / "strata-exl3", "qwen4exp")
++            fake_exe(src / X.BUILD_DIRS[1] / "strata-exl3", "qwen4_moe")
++            exe, note = X.resolve(src, "qwen4_moe")
++            self.assertEqual(exe, src / X.BUILD_DIRS[1] / "strata-exl3")
++            self.assertIsNone(note)
++
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_strata_exl3_bin_wins_and_a_mismatch_is_said(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            src = Path(tmp)
++            fake_exe(src / X.BUILD_DIRS[1] / "strata-exl3", "qwen4_moe")
++            mine = fake_exe(Path(tmp) / "elsewhere" / "strata", "qwen4exp")
++            with mock.patch.dict(os.environ, {"STRATA_EXL3_BIN": str(mine)}):
++                exe, _note = X.resolve(src, "qwen4exp")
++                self.assertEqual(exe, mine)
++                with self.assertRaises(X.Exl3Missing):
++                    X.resolve(src, "qwen4_moe")                           # the named build is for the other geometry
++
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_an_old_named_build_is_used_as_named_with_a_notice(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            old = fake_exe(Path(tmp) / "fork" / "strata", None)             # the fork binary: no geometry line yet
++            with mock.patch.dict(os.environ, {"STRATA_EXL3_BIN": str(old)}):
++                exe, note = X.resolve(Path(tmp), "qwen4_moe")
++            self.assertEqual(exe, old)
++            self.assertIn("STRATA_EXL3_BIN", note or "")
++
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_no_build_says_what_to_do(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            with self.assertRaises(X.Exl3Missing) as caught:
++                X.resolve(Path(tmp), "qwen4_moe")
++            self.assertIn("nix run .#build", str(caught.exception))
++            self.assertIn("STRATA_EXL3_GEOMETRY=qwen4", str(caught.exception))
++
++
++class Assembly(unittest.TestCase):
++    @unittest.skipIf(os.name == "nt", "the local builds are a Linux/HIP thing")
++    def test_launch_writes_the_run_config_for_the_folder(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            d = make_model_dir(root, "qwen4_moe")
++            (d / "tokenizer").mkdir()
++            src = root / "checkout"
++            exe = fake_exe(src / X.BUILD_DIRS[1] / "strata-exl3", "qwen4_moe")
++            r = runner_for(str(d))
++            cat = mock.Mock(src=src, root=root / "install")
++            (root / "install").mkdir()
++            with mock.patch.object(R.Runner, "catalog", cat):
++                path = r.ensure_model()
++            cfg = json.loads(path.read_text(encoding="utf-8"))
++            self.assertEqual(cfg["backend"], "hip")
++            self.assertEqual(cfg["exe"], str(exe))
++            self.assertEqual(cfg["args"][:2], ["--exl3", str(d)])
++            self.assertEqual(cfg["tokenizer"], str(d / "tokenizer"))
++            self.assertEqual(path.name, "strata-exl3-qwen4_moe.json")
++
++    def test_tuning_does_not_apply_to_an_exl3_launch(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            d = make_model_dir(Path(tmp), "qwen4_moe")
++            self.assertFalse(runner_for(str(d)).tuning_applies())
++
++
++class CacheFallback(unittest.TestCase):
++    def test_unrunnable_build_still_reports_via_cache(self):
++        """Outside the ROCm env the binary cannot load its libraries; the build directory's CMakeCache.txt still says its geometry."""
++        with tempfile.TemporaryDirectory() as tmp:
++            src = Path(tmp)
++            bld = src / "build-qwen4-exl3-hip"
++            bld.mkdir()
++            exe = bld / "strata-exl3"
++            exe.write_bytes(b"not a binary")            # not executable: geometry_of gets nothing, the cache answers
++            (bld / "CMakeCache.txt").write_text("STRATA_EXL3_QWEN4_35B:BOOL=ON\n", encoding="utf-8")
++            self.assertEqual(X.resolve(src, "qwen4_moe")[0], exe)
++            with self.assertRaises(X.Exl3Missing):
++                X.resolve(src, "qwen4exp")          # the cache says qwen4_moe only: a flash build is not a match
++
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
+-- 
+2.56.1
+

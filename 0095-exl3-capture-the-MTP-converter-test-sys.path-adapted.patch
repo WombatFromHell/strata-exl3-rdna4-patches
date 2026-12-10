@@ -1,0 +1,205 @@
+From abd52ed551991a6a5dd39d813cbfa338934ef6e9 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:23:32 -0700
+Subject: [PATCH 095/118] exl3: capture the MTP converter test; sys.path
+ adapted to this tree's layout
+
+fork #0014 shipped tools/test_mtp_gguf_to_exl3_mtp_rt.py (170 lines) beside the
+GGUF->mtp-rt converter. The converter was ported in slice 2 and gained the
+terminal/tools + terminal sys.path bootstrap; the test stayed untracked
+(fork-shaped: it inserted ROOT/tools and ROOT, where _paths.py does not live in
+this tree). Added the same two sys.path inserts the converter carries; nothing
+else changed - otherwise byte-identical to the fork's version.
+
+Verified on the gfx1201 box: 8/8 tests PASS on real data (mtp-Qwen4-35B-A3B-Q8_0.gguf,
+the UD-IQ4_XS embedded-MTP shard, and the known-good 4.5bpw mtp-rt oracle; no skips),
+56 s, repo venv python with the nix libstdc++/zlib dirs on LD_LIBRARY_PATH.
+---
+ tools/test_mtp_gguf_to_exl3_mtp_rt.py | 174 ++++++++++++++++++++++++++
+ 1 file changed, 174 insertions(+)
+ create mode 100644 tools/test_mtp_gguf_to_exl3_mtp_rt.py
+
+diff --git a/tools/test_mtp_gguf_to_exl3_mtp_rt.py b/tools/test_mtp_gguf_to_exl3_mtp_rt.py
+new file mode 100644
+index 000000000..e53741d16
+--- /dev/null
++++ b/tools/test_mtp_gguf_to_exl3_mtp_rt.py
+@@ -0,0 +1,174 @@
++"""tools/test_mtp_gguf_to_exl3_mtp_rt.py - tests for the GGUF -> Strata mtp-rt extractor.
++
++    python tools/test_mtp_gguf_to_exl3_mtp_rt.py
++and a known-good mtp-rt on this machine and skips when either is absent:
++    python tools/test_mtp_gguf_to_exl3_mtp_rt.py
++"""
++import subprocess
++import sys
++import unittest
++from pathlib import Path
++
++import numpy as np
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "tools"))
++sys.path.insert(0, str(ROOT))
++# this tree keeps the converter's deps with the Terminal: _paths.py in terminal/tools/, ref/ in terminal/
++sys.path.insert(0, str(ROOT / "terminal" / "tools"))
++sys.path.insert(0, str(ROOT / "terminal"))
++from _paths import add_gguf_py; add_gguf_py()
++
++GGUF = "/var/mnt/data0/strata/models/Unsloth-Qwen4-35B-A3B/MTP/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
++ORACLE = Path("/var/mnt/data0/strata/models/Qwen4-35B-A3B-EXL3-4.5bpw/mtp-rt")
++
++EMBEDDED = "/var/mnt/data1/vllm/models/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
++
++
++def _decode_dense(rt_dir):
++    """dense.bin -> {name: flat f64}, decoding q8_0 / bf16 / f32 per dense.txt."""
++    blob = (rt_dir / "dense.bin").read_bytes()
++    ents = {}
++    for line in (rt_dir / "dense.txt").read_text().splitlines():
++        name, kind, rows, cols, off, nbytes = line.split()
++        raw = blob[int(off):int(off) + int(nbytes)]
++        if kind == "q8_0":
++            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
++            d = b[:, :2].copy().view(np.float16).astype(np.float32).reshape(-1)
++            a = (b[:, 2:].view(np.int8).astype(np.float32) * d[:, None]).reshape(int(rows), int(cols))
++        elif kind == "bf16":
++            u = np.frombuffer(raw, dtype="<u2").reshape(int(rows), int(cols)).astype(np.uint32)
++            a = (u << 16).view(np.float32)
++        else:
++            a = np.frombuffer(raw, dtype="<f4").reshape(int(rows), int(cols))
++        ents[name] = a.astype(np.float64).ravel()
++    return ents
++
++
++class TestMapping(unittest.TestCase):
++    def setUp(self):
++        import mtp_gguf_to_exl3_mtp_rt as m
++        self.m = m
++
++    def test_eh_proj_split_order(self):
++        # fc_embedding is the FIRST 2048 input columns, fc_hidden the second (llama.cpp concats e_norm, h_norm)
++        w = np.zeros((2048, 4096), dtype=np.float32)
++        w[:, :2048] = 1.0
++        w[:, 2048:] = 2.0
++        emb, hid = self.m.split_eh_proj(w)
++        self.assertEqual(emb.mean(), 1.0)
++        self.assertEqual(hid.mean(), 2.0)
++
++    def test_index_qk_concat_order(self):
++        q = np.full((512, 2048), 1.0, dtype=np.float32)
++        k = np.full((128, 2048), 2.0, dtype=np.float32)
++        cat = self.m.cat_index_qk(q, k)
++        self.assertEqual(cat.shape, (640, 2048))
++        self.assertEqual(cat[:512].mean(), 1.0)
++        self.assertEqual(cat[512:].mean(), 2.0)
++
++    def test_down_inject_split_order(self):
++        # rows [:256] are the input-mix-down, rows [256:] the block-inject (verified against the oracle rt)
++        w = np.zeros((260, 8192), dtype=np.float32)
++        w[:256] = 1.0
++        w[256:] = 2.0
++        down, inj = self.m.split_down_inject(w)
++        self.assertEqual(down.shape, (256, 8192))
++        self.assertEqual(inj.shape, (4, 8192))
++        self.assertEqual(down.mean(), 1.0)
++        self.assertEqual(inj.mean(), 2.0)
++
++    def test_norms_are_copied_verbatim(self):
++        # The GGUF norms already match the engine-known-good rt as-is: NO Gemma "+1" here,
++        # unlike tools/exl3/mtp_exl3_to_rt.py which reads raw HF safetensors.
++        w = np.full((1, 256), 0.7, dtype=np.float32)
++        out = self.m.norm_f32(w)
++        np.testing.assert_array_equal(out, w)
++
++    def test_expert_blob_size_and_parity(self):
++        from gguf_writer import dequantize_q2_0
++        H, FF = 2048, 512
++        gate = np.random.default_rng(0).standard_normal((FF, H)).astype(np.float32)
++        up = np.random.default_rng(1).standard_normal((FF, H)).astype(np.float32)
++        down = np.random.default_rng(2).standard_normal((H, FF)).astype(np.float32)
++        blob = self.m.pack_expert_blob(gate, up, down, H, FF)
++        self.assertEqual(len(blob), 3 * (H * FF * 18 // 64))
++        nb_i, nb_d = 2 * FF * (H // 64), H * (FF // 64)
++        codes = np.frombuffer(blob[:16 * (nb_i + nb_d)], dtype=np.uint8).reshape(nb_i + nb_d, 16)
++        scales = np.frombuffer(blob[16 * (nb_i + nb_d):], dtype="<u2")
++
++        def dec(nblocks, off):
++            out = np.empty(nblocks * 64, dtype=np.float32)
++            for i in range(nblocks):
++                blk = scales[off + i:off + i + 1].tobytes() + codes[off + i].tobytes()
++                out[i * 64:(i + 1) * 64] = dequantize_q2_0(blk)
++            return out
++
++        inter = dec(nb_i, 0).reshape(2 * FF, H)
++        gate_rt, up_rt = inter[0::2], inter[1::2]
++        down_rt = dec(nb_d, nb_i).reshape(H, FF)
++        # Q2_0 is coarse: check correlation, not equality, and that gate/up are NOT swapped
++        for a, b in ((gate, gate_rt), (up, up_rt), (down, down_rt)):
++            av, bv = a.ravel().astype(np.float64), b.ravel().astype(np.float64)
++            self.assertGreater(float(av @ bv / np.linalg.norm(av) / np.linalg.norm(bv)), 0.9)
++        gv, uv = gate.ravel(), up.ravel()
++        self.assertLess(abs(float(gv @ up_rt.ravel()) / np.linalg.norm(gv) / np.linalg.norm(up_rt)), 0.5)
++
++
++class TestIntegration(unittest.TestCase):
++    """Real files: structure must match the oracle exactly; values may drift (updated MTP head)."""
++
++    def test_extract_matches_oracle_structure(self):
++        if not Path(GGUF).is_file() or not (ORACLE / "dense.txt").is_file():
++            self.skipTest("unsloth Q8_0 MTP GGUF or oracle mtp-rt not on this machine")
++        import tempfile
++        with tempfile.TemporaryDirectory() as td:
++            r = subprocess.run([sys.executable, str(ROOT / "tools/mtp_gguf_to_exl3_mtp_rt.py"),
++                                "--gguf", GGUF, "--out", td], capture_output=True, text=True)
++            self.assertEqual(r.returncode, 0, r.stderr)
++            out = Path(td)
++            oracle_txt = (ORACLE / "dense.txt").read_text()
++            new_txt = (out / "dense.txt").read_text()
++            # same names, kinds, shapes and byte sizes -> the index must be identical
++            self.assertEqual(new_txt, oracle_txt)
++            self.assertEqual((out / "experts.bin").stat().st_size, (ORACLE / "experts.bin").stat().st_size)
++            self.assertEqual((out / "dense.bin").stat().st_size, (ORACLE / "dense.bin").stat().st_size)
++
++    def test_values_track_the_oracle(self):
++        if not Path(GGUF).is_file() or not (ORACLE / "dense.txt").is_file():
++            self.skipTest("unsloth Q8_0 MTP GGUF or oracle mtp-rt not on this machine")
++        import tempfile
++        import mtp_gguf_to_exl3_mtp_rt as m
++        with tempfile.TemporaryDirectory() as td:
++            m.main(["--gguf", GGUF, "--out", td])
++            # decode both dense.bin files and compare entry by entry
++
++            old, new = _decode_dense(ORACLE), _decode_dense(Path(td))
++            worst = (1.0, "")
++            for name in old:
++                a, b = old[name], new[name]
++                c = float(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
++                if c < worst[0]:
++                    worst = (c, name)
++                # the GGUF head is a later fine-tune of the same block: every tensor must still track it
++                self.assertGreater(c, 0.5, f"{name}: cosine {c:.4f} vs oracle - wrong mapping?")
++
++
++    def test_embedded_gguf_tracks_oracle(self):
++        # a full model GGUF whose MTP layer is embedded as blk.40.* (shard 2 absent on purpose)
++        if not Path(EMBEDDED).is_file() or not (ORACLE / "dense.txt").is_file():
++            self.skipTest("embedded MTP GGUF or oracle mtp-rt not on this machine")
++        import tempfile
++        import mtp_gguf_to_exl3_mtp_rt as m
++        with tempfile.TemporaryDirectory() as td:
++            self.assertEqual(m.main(["--gguf", EMBEDDED, "--out", td]), 0)
++            self.assertEqual((Path(td) / "dense.txt").read_text(), (ORACLE / "dense.txt").read_text())
++            old, new = _decode_dense(ORACLE), _decode_dense(Path(td))
++            for name in old:
++                a, b = old[name], new[name]
++                c = float(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
++                self.assertGreater(c, 0.5, f"{name}: cosine {c:.4f} vs oracle - wrong mapping?")
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file
+-- 
+2.56.1
+

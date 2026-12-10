@@ -1,0 +1,183 @@
+From 3bbd095243a4bdd6962ca07176c3b4d4cd72a995 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:34:10 -0700
+Subject: [PATCH 009/118] exl3: slice 2.1c - checkpoint loader + geometry seam
+
+loader.cpp/hpp: the fork's single-device EXL3 load (generate.cpp L4184-4203) - Exl3Pack over the
+model dir, full compiled-shape layer range, #1250 host-page release unless STRATA_EXL3_KEEP_DENSE_PAGES.
+exl3_pack.cpp:598 wiring seam (the one deviation from the fork-identical copy): kCompiledGeometry
+instead of bare ModelGeometry defaults - upstream's defaults are Flash-Next 2560/48; Qwen4-35B-A3B
+compiles as q4_lite (2048/40, in-file MTP blk.40), which is what the fork's own defaults carry.
+Under flash_next kCompiledGeometry{} IS the member defaults, so that build is unchanged.
+main.cpp: real load after parse + fork-style stats line; cmake: cpu/exl3.cpp into the executable
+(exl3_pack.cpp's CPU fallback) + BLAS link split like the parity TUs (hipblas/cublas).
+---
+ engine/cmake/exl3.cmake           | 11 ++++++++++-
+ engine/src/artifact/exl3_pack.cpp |  7 ++++++-
+ engine/src/exl3/run/loader.cpp    | 31 +++++++++++++++++++++++++++++++
+ engine/src/exl3/run/loader.hpp    | 26 ++++++++++++++++++++++++++
+ engine/src/exl3/run/main.cpp      | 20 ++++++++++++++++++--
+ 5 files changed, 91 insertions(+), 4 deletions(-)
+ create mode 100644 engine/src/exl3/run/loader.cpp
+ create mode 100644 engine/src/exl3/run/loader.hpp
+
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+index 91015ab9f..b7086a7e4 100644
+--- a/engine/cmake/exl3.cmake
++++ b/engine/cmake/exl3.cmake
+@@ -4,7 +4,10 @@
+ # artifact static lib (slice 1.2) and kernels + tests (slice 1.3, with upstream's EXCLUDE_FROM_ALL /
+ # if(STRATA_BUILD_TESTS) split for test executables) land as additive blocks below.
+ # Slice 2.1b adds the options TU (options.cpp: CLI parser, contract per tools/run_exl3.py).
+-add_executable(strata-exl3 src/exl3/run/main.cpp src/exl3/run/options.cpp)
++# Slice 2.1b adds the options TU (options.cpp: CLI parser, contract per tools/run_exl3.py);
++# 2.1c adds loader.cpp (Exl3Pack over the model dir - the fork's single-device load path).
++add_executable(strata-exl3 src/exl3/run/main.cpp src/exl3/run/options.cpp src/exl3/run/loader.cpp
++                           src/kernels/cpu/exl3.cpp)   # exl3_pack.cpp's CPU fallback path (:266)
+ target_include_directories(strata-exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ # STRATA_EXL3 marks every TU sharing the EXL3-extended core types (WeightRef.exl3, WeightTable::set/finish -
+ # guarded additive seams in include/strata/core/weights.hpp). The default build never defines it and sees the
+@@ -73,6 +76,12 @@ endif()
+ # main stays small until Phase 2 adds the run-path TUs.
+ target_link_libraries(strata-exl3 PRIVATE
+   strata-exl3-artifact strata-exl3-kernels strata_core strata_kernels ggml-base ${_strata_gpu_runtime_target})
++# exl3.cu's GEMM paths need BLAS at link, the same split the parity TUs use (CUDA::cublas vs hipblas).
++if(STRATA_ENABLE_CUDA)
++  target_link_libraries(strata-exl3 PRIVATE CUDA::cublas)
++else()
++  target_link_libraries(strata-exl3 PRIVATE ${_strata_gpu_blas_target})
++endif()
+ 
+ if(STRATA_BUILD_TESTS)
+   # CPU parity against the numpy-spec fixtures (tools/exl3/emit_fixture.py), one per integer K - the fork's
+diff --git a/engine/src/artifact/exl3_pack.cpp b/engine/src/artifact/exl3_pack.cpp
+index 7c81782e3..b6248c74c 100644
+--- a/engine/src/artifact/exl3_pack.cpp
++++ b/engine/src/artifact/exl3_pack.cpp
+@@ -595,7 +595,12 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
+     (void) stream;
+     Impl& im = *impl_;
+     try {
+-        const ModelGeometry g;
++        // WIP port wiring seam (the one deviation from the fork-identical copy): upstream's ModelGeometry
++        // member defaults are Flash-Next's 2560/48; this build compiles for kCompiledGeometry of the shape
++        // selected at configure time (-DSTRATA_GEOMETRY=q4_lite -> Qwen4-35B-A3B's G1 2048/40, which is what
++        // the fork's own geometry.hpp defaults carry, fork L29-30). Under flash_next kCompiledGeometry{} IS
++        // the member defaults, so that build's semantics are unchanged.
++        const ModelGeometry g = kCompiledGeometry;
+         int device = -1;
+         if (layer_lo < 0 || layer_lo >= layer_hi || layer_hi > (int) g.n_layers || !im.dev_allocs.empty() ||
+             cudaGetDevice(&device) != cudaSuccess || device != im.device) {
+diff --git a/engine/src/exl3/run/loader.cpp b/engine/src/exl3/run/loader.cpp
+new file mode 100644
+index 000000000..5fb3827b2
+--- /dev/null
++++ b/engine/src/exl3/run/loader.cpp
+@@ -0,0 +1,31 @@
++// engine/src/exl3/run/loader.cpp - slice 2.1c: the fork's single-device EXL3 load, verbatim shape.
++#include "loader.hpp"
++
++#include <cstdlib>
++#include <cstring>
++
++#include "strata/artifact/exl3_pack.hpp"
++#include "strata/core/geometry.hpp"
++
++namespace strata {
++namespace exl3 {
++
++bool load_exl3_model(const std::string& dir, LoadedModel& out, std::string& err) {
++    out.pack = std::make_unique<core::Exl3Pack>(dir);
++    // The fork passes g.n_layers from its config read; here the compiled shape carries the same number.
++    if (!out.pack->build(out.wt, err, nullptr, 0, (int) core::kCompiledGeometry.n_layers)) return false;
++
++    // GGUF parity for host RAM (#1250's principle, fork generate.cpp L4199-4207): the dense tensors are
++    // on the GPU now, so their host pages go back - only the expert tensors belong in the page cache.
++    // STRATA_EXL3_KEEP_DENSE_PAGES=1 is the A/B way back. shortcut: the fork's STRATA_EXL3_DENSE_MV
++    // pre-grow block (generate.cpp L4209+) waits for 2.1d, when the gemv workspace exists to reserve in.
++    const char* keep = std::getenv("STRATA_EXL3_KEEP_DENSE_PAGES");
++    if (keep == nullptr || *keep == '\0' || std::strcmp(keep, "0") == 0) {
++        std::string note;
++        out.pack->release_host_pages(note);
++    }
++    return true;
++}
++
++}  // namespace exl3
++}  // namespace strata
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/loader.hpp b/engine/src/exl3/run/loader.hpp
+new file mode 100644
+index 000000000..b3150d935
+--- /dev/null
++++ b/engine/src/exl3/run/loader.hpp
+@@ -0,0 +1,26 @@
++// engine/src/exl3/run/loader.hpp - slice 2.1c: build the engine WeightTable from an EXL3 model dir.
++#pragma once
++
++#include <memory>
++#include <string>
++
++#include "strata/core/weights.hpp"
++
++namespace strata {
++namespace core { class Exl3Pack; }
++
++namespace exl3 {
++
++struct LoadedModel {
++    std::unique_ptr<core::Exl3Pack> pack;  // owns the device arena + the per-layer expert stores
++    core::WeightTable wt;                  // engine names -> refs (EXL3 linears via WeightRef::exl3)
++};
++
++// The fork's single-device path (fork generate.cpp L4184-4203): Exl3Pack over the model dir, build()
++// uploads every EXL3 linear and stages the rest into a device arena. The layer range is the full
++// compiled shape (kCompiledGeometry.n_layers - q4_lite's 40 for Qwen4-35B-A3B; the fork passes its
++// g.n_layers, same number). Host-page release follows #1250 unless STRATA_EXL3_KEEP_DENSE_PAGES is set.
++bool load_exl3_model(const std::string& dir, LoadedModel& out, std::string& err);
++
++}  // namespace exl3
++}  // namespace strata
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index e21e33061..81ea96855 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -4,7 +4,11 @@
+ // + run path land in slices 2.1c/d. Like strata-hy4, the engine refuses a flag it does not know.
+ #include <cstdio>
+ #include <string>
++#include <chrono>
+ #include "options.hpp"
++#include "loader.hpp"
++#include "strata/artifact/exl3_pack.hpp"
++#include "strata/core/exl3_flags.hpp"
+ 
+ namespace {
+ 
+@@ -46,7 +50,19 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+         return rc;
+     }
+-    std::fputs("strata-exl3: options parsed; the weights load + run path land in slice 2.1c/d (see --help)\n",
+-               stderr);
++    for (const auto& d : strata::core::apply_exl3_defaults()) std::fprintf(stderr, "strata-exl3: %s\n", d.c_str());
++
++    // Slice 2.1c: the weights load is real now; only the generation loop (2.1d) is still pending.
++    strata::exl3::LoadedModel model;
++    const auto load_t0 = std::chrono::steady_clock::now();
++    if (!load_exl3_model(o.exl3_dir, model, err)) {
++        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++        return 1;
++    }
++    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
++    std::fprintf(stderr, "strata-exl3: EXL3 %s: %zu roles, %.1f MiB linears, %.1f MiB staged, in %.1f s\n",
++                 o.exl3_dir.c_str(), model.wt.all().size(), (double) model.pack->exl3_bytes() / (1 << 20),
++                 (double) model.pack->arena_bytes() / (1 << 20), secs);
++    std::fputs("strata-exl3: weights loaded; the generation loop lands in slice 2.1d\n", stderr);
+     return 1;
+ }
+\ No newline at end of file
+-- 
+2.56.1
+

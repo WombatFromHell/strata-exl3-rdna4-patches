@@ -1,0 +1,61 @@
+From ae07986a9df67dfd0d094d443f1b20e99d529ea7 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:34:20 -0700
+Subject: [PATCH 052/118] ple-parity: emitter takes --dim (fixture row width
+ must match the build's PLE_HEAD_DIM: 128 qwen4 / 160 flash); ctest passes it
+ from STRATA_EXL3_QWEN4_35B - parity gate PASS vs numpy codec
+
+---
+ engine/cmake/exl3.cmake        | 12 +++++++++---
+ tools/exl3/emit_ngram_table.py |  6 ++++--
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+index 2893fb6c6..45ea0ca81 100644
+--- a/engine/cmake/exl3.cmake
++++ b/engine/cmake/exl3.cmake
+@@ -174,9 +174,15 @@ if(STRATA_BUILD_TESTS)
+   target_include_directories(ple_exl3_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   target_link_libraries(ple_exl3_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   if(NOT _exl3_python STREQUAL "")
+-    add_test(NAME ple_exl3_fixtures
+-             COMMAND ${_exl3_python} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/exl3/emit_ngram_table.py
+-                     --out ${CMAKE_CURRENT_BINARY_DIR}/ngram_fixture)
++  # The fixture's row width must match the build's PLE_HEAD_DIM (the qwen4 option narrows n_embd to
++  # 2048 -> 128; flash-family stays 160).
++  set(_exl3_ple_dim 160)
++  if(STRATA_EXL3_QWEN4_35B)
++    set(_exl3_ple_dim 128)
++  endif()
++  add_test(NAME ple_exl3_fixtures
++           COMMAND ${_exl3_python} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/exl3/emit_ngram_table.py
++                   --dim ${_exl3_ple_dim} --out ${CMAKE_CURRENT_BINARY_DIR}/ngram_fixture)
+     set_tests_properties(ple_exl3_fixtures PROPERTIES FIXTURES_SETUP ngram_fixture_data)
+     add_test(NAME ple_exl3_parity COMMAND ple_exl3_parity ${CMAKE_CURRENT_BINARY_DIR}/ngram_fixture)
+     set_tests_properties(ple_exl3_parity PROPERTIES FIXTURES_REQUIRED ngram_fixture_data)
+diff --git a/tools/exl3/emit_ngram_table.py b/tools/exl3/emit_ngram_table.py
+index b74111c7d..e9c471f56 100644
+--- a/tools/exl3/emit_ngram_table.py
++++ b/tools/exl3/emit_ngram_table.py
+@@ -25,14 +25,16 @@ def main() -> int:
+     ap.add_argument("--rows", type=int, default=32)
+     ap.add_argument("--K", type=int, default=5)
+     ap.add_argument("--seed", type=int, default=99)
++    ap.add_argument("--dim", type=int, default=ngram.ROW_DIM,
++                    help="row width the build decodes at: 160 for flash-family, 128 for qwen4-family")
+     args = ap.parse_args()
+     from safetensors.numpy import save_file
+ 
+-    rows, K, dim, heads = args.rows, args.K, ngram.ROW_DIM, 16
++    rows, K, dim, heads = args.rows, args.K, args.dim, 16
+     rng = np.random.default_rng(args.seed)
+     assert rows % heads == 0
+ 
+-    rings = np.zeros((rows, ngram.words_per_row(K)), dtype=np.int16)
++    rings = np.zeros((rows, ngram.words_per_row(K, dim)), dtype=np.int16)
+     for r in range(rows):
+         sym = rng.integers(0, 1 << K, size=dim, dtype=np.int64)
+         st = np.zeros(dim, dtype=np.int64)
+-- 
+2.56.1
+

@@ -1,0 +1,474 @@
+From 30dcb0ec87e0fd464cbf9a1fed2673787159fd90 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:46:12 -0700
+Subject: [PATCH 008/118] exl3: slice 2.1b - CLI parser (options.cpp) +
+ contract test; main wired to parse_exl3_options
+
+Flag names/value formats mirror the tools/run_exl3.py engine contract; block semantics copied
+verbatim from the fork's parse chain where extractable (--prefill, --qsa-indexer validation,
+--peer-p2p mapping, --tokens/--tokens-file); parse_i64_list verbatim from upstream tip. Errors
+route through an internal Fail -> err + rc 2 (testability deviation, documented). New ctest:
+exl3_options_test.
+---
+ engine/cmake/exl3.cmake              |  10 +-
+ engine/src/exl3/run/main.cpp         |  34 +++--
+ engine/src/exl3/run/options.cpp      | 188 +++++++++++++++++++++++++++
+ engine/src/exl3/run/options.hpp      |   6 +
+ engine/src/exl3/run/options_test.cpp | 144 ++++++++++++++++++++
+ 5 files changed, 371 insertions(+), 11 deletions(-)
+ create mode 100644 engine/src/exl3/run/options.cpp
+ create mode 100644 engine/src/exl3/run/options_test.cpp
+
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+index 837a6001f..91015ab9f 100644
+--- a/engine/cmake/exl3.cmake
++++ b/engine/cmake/exl3.cmake
+@@ -3,7 +3,8 @@
+ # STRATA_BUILD_HY4). Pattern per cmake/hy4_flash_gguf.cmake. Slice 1.1 is the target skeleton only; the
+ # artifact static lib (slice 1.2) and kernels + tests (slice 1.3, with upstream's EXCLUDE_FROM_ALL /
+ # if(STRATA_BUILD_TESTS) split for test executables) land as additive blocks below.
+-add_executable(strata-exl3 src/exl3/run/main.cpp)
++# Slice 2.1b adds the options TU (options.cpp: CLI parser, contract per tools/run_exl3.py).
++add_executable(strata-exl3 src/exl3/run/main.cpp src/exl3/run/options.cpp)
+ target_include_directories(strata-exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ # STRATA_EXL3 marks every TU sharing the EXL3-extended core types (WeightRef.exl3, WeightTable::set/finish -
+ # guarded additive seams in include/strata/core/weights.hpp). The default build never defines it and sees the
+@@ -119,6 +120,13 @@ if(STRATA_BUILD_TESTS)
+     strata-exl3-artifact strata-exl3-kernels strata_core ggml-base ${_strata_gpu_runtime_target})
+   add_test(NAME exl3_band8_store_test COMMAND exl3_band8_store_test)
+ 
++  # Slice 2.1b: CLI parser contract test (hand-written wiring around the verbatim Options struct;
++  # assert-based, stdlib-only - options.cpp itself needs just host_limits.hpp + the two core headers
++  # the struct references). TMPDIR keeps its token-file case inside the ctest temp recipe.
++  add_executable(exl3_options_test src/exl3/run/options_test.cpp src/exl3/run/options.cpp)
++  target_include_directories(exl3_options_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  add_test(NAME exl3_options_test COMMAND exl3_options_test)
++
+   # GPU parity TUs: compile+link proof for exl3.cu under this toolchain; running them needs a free GPU
+   # (Phase 4 gate). Same language split + compat shim as the kernels lib.
+   foreach(_t exl3_gpu_parity exl3_gemv_parity)
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index dbb454ffb..e21e33061 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -1,19 +1,27 @@
+ // strata-exl3 - the Qwen EXL3 safetensors trellis engine (qwen4exp / qwen4_moe families), built under
+-// upstream's option-gated program-target pattern (cf. strata-hy4). Phase 1.1 = skeleton: version + usage.
+-// The artifact layer (slice 1.2) and kernels/run-path (1.3+) fill this in; fork sources are copied unedited
+-// where possible. Like strata-hy4, the engine refuses a flag it does not know.
++// upstream's option-gated program-target pattern (cf. strata-hy4). Slice 2.1b wires the CLI parser
++// (options.cpp - contract per tools/run_exl3.py, provenance per block in that file); the weights load
++// + run path land in slices 2.1c/d. Like strata-hy4, the engine refuses a flag it does not know.
+ #include <cstdio>
+ #include <string>
++#include "options.hpp"
+ 
+ namespace {
+ 
+ void printUsage() {
+     std::fputs(
+-        "strata-exl3 - Qwen EXL3 safetensors trellis engine (skeleton)\n"
++        "strata-exl3 - Qwen EXL3 safetensors trellis engine (slice 2.1b: options)\n"
+         "\n"
+-        "usage: strata-exl3 [--version | --help]\n"
++        "usage: strata-exl3 --exl3 DIR [options] (--tokens 1,2,3 | --tokens-file PATH)\n"
+         "\n"
+-        "The run-path (--exl3 DIR, sampling, MTP, peer options) lands with the Phase 2 port.\n",
++        "model:    --exl3 DIR (required)   --ple-exl3 FILE   --ple-io direct|mmap|ram\n"
++        "memory:   --expert-cache auto|MiB --vram-reserve-mib N --kv fp16|int8 [--kv-resident N]\n"
++        "          --expert-profile FILE   --qsa-indexer N (multiple of 4, 256..16384)\n"
++        "prefill:  --prefill auto|auto:N|N --max-context N\n"
++        "draft:    --mtp DIR --spec N [--spec-min-p P] --stop-eos      (MTP run path: slice 2.2)\n"
++        "peer:     --peer-device N --peer-p2p off|auto|on --peer-prefill-pipe\n"
++        "          --peer-reserve-mib N --peer-slots N                (peer tiers: Phase 3)\n"
++        "sampling: --greedy --seed N --temperature F --top-p F --top-k N --max-new N\n",
+         stdout);
+ }
+ 
+@@ -27,12 +35,18 @@ int main(int argc, char** argv) {
+             return 0;
+         }
+         if (arg == "--version") {
+-            std::fputs("strata-exl3 (EXL3-for-Qwen port, Phase 1.1 skeleton)\n", stdout);
++            std::fputs("strata-exl3 (EXL3-for-Qwen port, slice 2.1b: options)\n", stdout);
+             return 0;
+         }
+-        std::fprintf(stderr, "strata-exl3: unknown argument '%s' - try --help\n", arg.c_str());
+-        return 2;
+     }
+-    std::fputs("strata-exl3: no run-path yet - the model interface lands in Phase 2 (see --help)\n", stderr);
++    Options o;
++    std::string err;
++    const int rc = parse_exl3_options(argc, argv, o, err);
++    if (rc != 0) {
++        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++        return rc;
++    }
++    std::fputs("strata-exl3: options parsed; the weights load + run path land in slice 2.1c/d (see --help)\n",
++               stderr);
+     return 1;
+ }
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/options.cpp b/engine/src/exl3/run/options.cpp
+new file mode 100644
+index 000000000..aebcdddb5
+--- /dev/null
++++ b/engine/src/exl3/run/options.cpp
+@@ -0,0 +1,188 @@
++// engine/src/exl3/run/options.cpp - slice 2.1b: the strata-exl3 CLI parser.
++//
++// The fork's parse chain is one giant if/else inside main() (generate.cpp ~L2600-4100) and cannot be
++// extracted verbatim, so this file is hand-written WIRING: flag names and value formats mirror the
++// engine contract tools/run_exl3.py assembles (parked at .pi/port/seams/fork_run_exl3.py), and each
++// block's semantics mirror the fork's parse chain line-for-line where a block could be copied
++// (--prefill, --qsa-indexer validation, --peer-p2p mapping, --tokens/--tokens-file). Documented
++// deviations: (1) stderr+return/exit becomes an internal Fail exception caught once at the boundary
++// into err + rc 2 (testability; the fork's next() std::exit(2)s); (2) parse_i64_list is copied
++// verbatim from upstream tip engine/src/program/generate.cpp L1637-1665 (TU-local there, so it is
++// TU-local here); (3) --exl3 DIR is required and --pack is refused (the GGUF pack path is not ported).
++#include "options.hpp"
++
++#include <charconv>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include "strata/platform/host_limits.hpp"
++
++namespace {
++
++struct Fail : std::runtime_error {
++    explicit Fail(const std::string& what) : std::runtime_error(what) {}
++};
++
++// VERBATIM from upstream tip engine/src/program/generate.cpp L1637-1665 (TU-local there).
++bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
++    out.clear();
++    if (s == nullptr) { err = "token list was empty"; return false; }
++    // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
++    // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
++    const size_t slen = std::strlen(s);
++    if (slen >= 64) out.reserve(slen / 5);
++    const char* p = s;
++    const char* const end = s + slen;
++    auto is_delim = [](unsigned char c) {
++        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
++    };
++    while (p < end) {
++        while (p < end && is_delim((unsigned char) *p)) ++p;
++        if (p >= end) break;
++        const char* tok_start = p;
++        while (p < end && !is_delim((unsigned char) *p)) ++p;
++        int32_t id = 0;
++        const auto parsed = std::from_chars(tok_start, p, id);
++        if (parsed.ec != std::errc{} || parsed.ptr != p || id < 0) {
++            err = "invalid token id: expected an integer in [0, 2147483647]";
++            out.clear();
++            return false;
++        }
++        out.push_back(id);
++    }
++    return true;
++}
++
++void parse_impl(int argc, const char* const* argv, Options& o) {
++    bool have_tokens = false;
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        auto next = [&](const char* what) -> const char* {
++            if (i + 1 >= argc) throw Fail(std::string(what) + " needs a value");
++            return argv[++i];
++        };
++        if (a == "--exl3") {
++            o.exl3_dir = next("--exl3");
++        }
++        else if (a == "--pack") {
++            throw Fail("--pack: strata-exl3 runs an EXL3 safetensors model dir (--exl3); the GGUF pack path is not ported");
++        }
++        else if (a == "--ple-exl3") { o.ple_exl3 = next("--ple-exl3"); }
++        else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
++        // VERBATIM semantics, fork generate.cpp L2850-2853: "auto" is -1, anything else MiB.
++        else if (a == "--expert-cache") {
++            const std::string v = next("--expert-cache");
++            o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
++            o.expert_cache_given = true;
++        }
++        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
++        // VERBATIM block, fork generate.cpp L2872-2893 (--prefill auto / auto:N / N + the #282 ceiling).
++        else if (a == "--prefill") {
++            const std::string v = next("--prefill");
++            o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
++            o.prefill_explicit = !o.prefill_auto;
++            // #282: auto:N (N = 16384 or 32768) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
++            const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
++            const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5)
++                                     : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
++            o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
++            o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
++            {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
++                // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
++#if defined(STRATA_USE_HIP) && defined(_WIN32)
++                constexpr bool win_hip = true;
++#else
++                constexpr bool win_hip = false;
++#endif
++                const bool bare_auto = v == "auto" && !(o.prefill_auto && env_max != nullptr);
++                o.prefill_auto_bare = bare_auto && o.prefill_auto;
++                o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(win_hip, bare_auto && o.prefill_auto);
++                if (o.prefill_auto_cap > 0) o.prefill_chunk = std::min(o.prefill_chunk, o.prefill_auto_cap);
++            }
++        }
++        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
++        else if (a == "--kv") o.kv = next("--kv");
++        // Launcher rule mirrored (run_exl3.py refuses negatives before the engine ever sees them).
++        else if (a == "--kv-resident") {
++            o.kv_resident = std::atoll(next("--kv-resident"));
++            if (o.kv_resident < 0) throw Fail("--kv-resident must be >= 0");
++            o.kv_resident_given = true;
++        }
++        // VERBATIM validation, fork generate.cpp L3042-3052.
++        else if (a == "--qsa-indexer" || a == "--qsa-indexer-budget") {
++            const std::string qv = next(a.c_str());
++            int64_t number = 0;
++            const auto res = std::from_chars(qv.data(), qv.data() + qv.size(), number);
++            if (res.ec != std::errc{} || res.ptr != qv.data() + qv.size() ||
++                number < 256 || number > 16384 || (number % 4) != 0) {
++                throw Fail(std::string(a) + " requires a multiple of 4 in 256..16384 (e.g. 2048 or 4096)");
++            }
++            o.qsa_indexer = number;
++        }
++        else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
++        else if (a == "--mtp") o.mtp = next("--mtp");
++        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
++        else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
++        else if (a == "--stop-eos") o.stop_eos = true;
++        // VERBATIM mapping, fork generate.cpp L3032-3040.
++        else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
++        else if (a == "--peer-p2p") {
++            const std::string pm = next("--peer-p2p");
++            if (pm == "off" || pm == "0" || pm == "false") o.peer_p2p = 0;
++            else if (pm == "auto") o.peer_p2p = 1;
++            else if (pm == "on" || pm == "1" || pm == "true") o.peer_p2p = 2;
++            else throw Fail("--peer-p2p must be off, auto, or on");
++        }
++        else if (a == "--peer-prefill-pipe") o.peer_prefill_pipe = true;
++        else if (a == "--peer-reserve-mib") { o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib")); o.peer_reserve_given = true; }
++        else if (a == "--peer-slots") o.peer_slots = std::atoll(next("--peer-slots"));
++        // VERBATIM blocks, fork generate.cpp L2721-2738.
++        else if (a == "--tokens") {
++            if (have_tokens) throw Fail("supply one token input only");
++            std::string e;
++            if (!parse_i64_list(next("--tokens"), o.tokens, e)) throw Fail(e);
++            have_tokens = true;
++        }
++        else if (a == "--tokens-file") {
++            if (have_tokens) throw Fail("supply one token input only");
++            std::ifstream input(next("--tokens-file"));
++            if (!input) throw Fail("cannot open token file");
++            std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
++            if (input.bad()) throw Fail("cannot read token file");
++            std::string error;
++            if (text.find('\0') != std::string::npos || !parse_i64_list(text.c_str(), o.tokens, error)) {
++                throw Fail("malformed token file: " + error);
++            }
++            have_tokens = true;
++        }
++        else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
++        else if (a == "--greedy") o.greedy = true;
++        // VERBATIM, fork generate.cpp L2751: an explicit seed implies sampling.
++        else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
++        else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
++        else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
++        else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
++        else {
++            // The fork's own rule (options-region.txt): an unknown flag is an ERROR, not a warning.
++            throw Fail("unknown argument: " + a);
++        }
++    }
++    if (o.exl3_dir.empty()) throw Fail("--exl3 DIR is required: strata-exl3 runs an EXL3 safetensors model dir");
++}
++
++} // namespace
++
++int parse_exl3_options(int argc, const char* const* argv, Options& o, std::string& err) {
++    try {
++        parse_impl(argc, argv, o);
++        return 0;
++    } catch (const Fail& f) {
++        err = f.what();
++        return 2;
++    }
++}
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/options.hpp b/engine/src/exl3/run/options.hpp
+index 4f29d3353..f0a06465c 100644
+--- a/engine/src/exl3/run/options.hpp
++++ b/engine/src/exl3/run/options.hpp
+@@ -402,3 +402,9 @@ struct Options {
+     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+ };
++
++// --- slice 2.1b API: hand-written wiring around the verbatim struct above. Flag names and value
++// formats mirror the engine contract tools/run_exl3.py assembles; block semantics mirror the fork's
++// parse chain (provenance per block in options.cpp). Returns 0 on success, 2 on any error with the
++// message in err; never throws, never exits.
++int parse_exl3_options(int argc, const char* const* argv, Options& o, std::string& err);
+diff --git a/engine/src/exl3/run/options_test.cpp b/engine/src/exl3/run/options_test.cpp
+new file mode 100644
+index 000000000..cdd597bf1
+--- /dev/null
++++ b/engine/src/exl3/run/options_test.cpp
+@@ -0,0 +1,144 @@
++// engine/src/exl3/run/options_test.cpp - slice 2.1b gate: parse_exl3_options contract tests.
++//
++// Assert-based, no framework (the suite's style); exits with the failure count. The argv lines mirror
++// what tools/run_exl3.py assembles for --family qwen (parked at .pi/port/seams/fork_run_exl3.py).
++#include "options.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++#include <vector>
++
++namespace {
++
++int failures = 0;
++
++void check(bool ok, const char* what) {
++    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; }
++}
++
++struct Run { int rc; std::string err; Options o; };
++
++Run parse(const std::vector<std::string>& args) {
++    std::vector<const char*> v;
++    v.reserve(args.size() + 1);
++    v.push_back("strata-exl3");
++    for (const auto& s : args) v.push_back(s.c_str());
++    Options o;
++    std::string err;
++    const int rc = parse_exl3_options(static_cast<int>(v.size()), v.data(), o, err);
++    return Run{rc, err, o};
++}
++
++void test_required() {
++    const Run r = parse({"--max-new", "4"});
++    check(r.rc == 2 && r.err.find("--exl3") != std::string::npos, "--exl3 required: rc 2 + message");
++}
++
++// The exact qwen flag line run_exl3.py assembles (L310-330), with its defaults.
++void test_contract_line() {
++    const Run r = parse({"--exl3", "/models/q", "--ple-exl3", "/models/q/ngram_embedding.safetensors",
++                         "--ple-io", "direct", "--expert-cache", "auto", "--prefill", "8192",
++                         "--max-context", "65536", "--kv", "int8", "--vram-reserve-mib", "2048"});
++    check(r.rc == 0, "contract line parses: rc 0");
++    if (r.rc != 0) { std::fprintf(stderr, "  err: %s\n", r.err.c_str()); return; }
++    check(r.o.exl3_dir == "/models/q", "exl3_dir");
++    check(r.o.ple_exl3 == "/models/q/ngram_embedding.safetensors", "ple_exl3");
++    check(r.o.ple_io == "direct" && r.o.ple_io_explicit, "ple_io + explicit");
++    check(r.o.expert_cache == -1 && r.o.expert_cache_given, "expert-cache auto -> -1 + given");
++    check(r.o.prefill_chunk == 8192 && !r.o.prefill_auto && r.o.prefill_explicit, "prefill 8192 explicit chunk");
++    check(r.o.max_context == 65536, "max_context");
++    check(r.o.kv == "int8", "kv int8");
++    check(r.o.vram_reserve_mib == 2048 && r.o.vram_reserve_given, "vram-reserve-mib + given");
++}
++
++void test_prefill_auto() {
++    unsetenv("STRATA_PREFILL_AUTO_MAX");
++    const Run bare = parse({"--exl3", "d", "--prefill", "auto"});
++    check(bare.rc == 0 && bare.o.prefill_auto && bare.o.prefill_chunk == 8192, "bare auto -> 8192 on Linux");
++    const Run big = parse({"--exl3", "d", "--prefill", "auto:40000"});
++    check(big.rc == 0 && big.o.prefill_auto_max == 32768 && big.o.prefill_chunk == 32768, "auto:40000 clamps to 32768");
++    const Run mid = parse({"--exl3", "d", "--prefill", "auto:16384"});
++    check(mid.rc == 0 && mid.o.prefill_auto_max == 16384, "auto:16384 keeps 16384");
++}
++
++void test_qsa_indexer() {
++    check(parse({"--exl3", "d", "--qsa-indexer", "100"}).rc == 2, "qsa 100 refused (<256)");
++    check(parse({"--exl3", "d", "--qsa-indexer", "302"}).rc == 2, "qsa 302 refused (not a multiple of 4)");
++    check(parse({"--exl3", "d", "--qsa-indexer", "abc"}).rc == 2, "qsa abc refused");
++    const Run ok = parse({"--exl3", "d", "--qsa-indexer", "2048"});
++    check(ok.rc == 0 && ok.o.qsa_indexer == 2048, "qsa 2048 accepted");
++    const Run alias = parse({"--exl3", "d", "--qsa-indexer-budget", "4096"});
++    check(alias.rc == 0 && alias.o.qsa_indexer == 4096, "qsa-indexer-budget alias");
++}
++
++void test_peer_p2p() {
++    struct Case { const char* in; int want; };
++    for (const Case c : {Case{"off", 0}, Case{"0", 0}, Case{"false", 0}, Case{"auto", 1},
++                         Case{"on", 2}, Case{"1", 2}, Case{"true", 2}}) {
++        const Run r = parse({"--exl3", "d", "--peer-p2p", c.in});
++        check(r.rc == 0 && r.o.peer_p2p == c.want, "peer-p2p mapping");
++    }
++    const Run bad = parse({"--exl3", "d", "--peer-p2p", "maybe"});
++    check(bad.rc == 2 && bad.err.find("off, auto, or on") != std::string::npos, "peer-p2p bogus refused");
++}
++
++void test_tokens() {
++    const Run ok = parse({"--exl3", "d", "--tokens", "1, 2 ,3"});
++    check(ok.rc == 0 && ok.o.tokens.size() == 3 && ok.o.tokens[0] == 1 && ok.o.tokens[2] == 3, "comma/whitespace token list");
++    const Run dup = parse({"--exl3", "d", "--tokens", "1", "--tokens", "2"});
++    check(dup.rc == 2 && dup.err.find("supply one token input only") != std::string::npos, "duplicate token input refused");
++    check(parse({"--exl3", "d", "--tokens", "1,x"}).rc == 2, "malformed token id refused");
++    check(parse({"--exl3", "d", "--tokens", "-1"}).rc == 2, "negative token id refused");
++    check(parse({"--exl3", "d", "--tokens-file", "/nonexistent/exl3_opts_tokens.txt"}).rc == 2, "missing token file refused");
++
++    const char* td = std::getenv("TMPDIR");
++    const std::string path = std::string(td ? td : ".") + "/exl3_opts_test_tokens.txt";
++    { std::ofstream f(path); f << "7,8\n9"; }
++    const Run file = parse({"--exl3", "d", "--tokens-file", path.c_str()});
++    check(file.rc == 0 && file.o.tokens.size() == 3 && file.o.tokens[1] == 8, "token file parses (commas + newlines)");
++    { std::ofstream f(path); f.write("7\0bad", 6); }   // explicit length: operator<< would stop at the NUL
++    const Run nul = parse({"--exl3", "d", "--tokens-file", path.c_str()});
++    check(nul.rc == 2 && nul.err.find("malformed token file") != std::string::npos, "NUL byte refused");
++    std::remove(path.c_str());
++}
++
++void test_sampling() {
++    const Run seed = parse({"--exl3", "d", "--seed", "5"});
++    check(seed.rc == 0 && seed.o.seed == 5 && !seed.o.greedy, "--seed implies sampling");
++    const Run greedy = parse({"--exl3", "d", "--greedy"});
++    check(greedy.rc == 0 && greedy.o.greedy, "--greedy sets greedy");
++    const Run temps = parse({"--exl3", "d", "--temperature", "0.7", "--top-p", "0.9", "--top-k", "40"});
++    check(temps.rc == 0 && temps.o.temperature > 0.69f && temps.o.temperature < 0.71f
++          && temps.o.top_p > 0.89f && temps.o.top_p < 0.91f && temps.o.top_k == 40, "sampling floats/ints");
++}
++
++void test_refusals() {
++    const Run pack = parse({"--exl3", "d", "--pack", "p"});
++    check(pack.rc == 2 && pack.err.find("not ported") != std::string::npos, "--pack refused with reason");
++    const Run unknown = parse({"--exl3", "d", "--max-neww"});
++    check(unknown.rc == 2 && unknown.err.find("unknown argument") != std::string::npos, "unknown flag is an error");
++    const Run missing = parse({"--exl3"});
++    check(missing.rc == 2 && missing.err.find("needs a value") != std::string::npos, "missing value refused");
++    const Run kvneg = parse({"--exl3", "d", "--kv-resident", "-5"});
++    check(kvneg.rc == 2, "--kv-resident negative refused");
++    const Run cache = parse({"--exl3", "d", "--expert-cache", "8192"});
++    check(cache.rc == 0 && cache.o.expert_cache == 8192 && cache.o.expert_cache_given, "numeric expert-cache");
++}
++
++} // namespace
++
++int main() {
++    test_required();
++    test_contract_line();
++    test_prefill_auto();
++    test_qsa_indexer();
++    test_peer_p2p();
++    test_tokens();
++    test_sampling();
++    test_refusals();
++    if (failures == 0) { std::fputs("exl3_options_test: all checks passed\n", stdout); return 0; }
++    std::fprintf(stderr, "exl3_options_test: %d failure(s)\n", failures);
++    return 1;
++}
+\ No newline at end of file
+-- 
+2.56.1
+

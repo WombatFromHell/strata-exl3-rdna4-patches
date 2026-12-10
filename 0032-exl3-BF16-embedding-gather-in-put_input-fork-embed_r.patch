@@ -1,0 +1,47 @@
+From bfb78065bb16ed296a806456821c83f663ab5b31 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:56:01 -0700
+Subject: [PATCH 032/118] exl3: BF16 embedding gather in put_input (fork
+ embed_row EXL3 branch; kept target-side per seam design)
+
+---
+ engine/src/exl3/run/main.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 2b158574a..d2faf0de1 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -14,6 +14,7 @@
+ #include "strata/core/layer.hpp"
+ #include "strata/core/native_head.hpp"
+ #include "strata/kernels/sampler.hpp"
++#include "strata/kernels/exl3.hpp"
+ #include <cmath>
+ #include "drive.hpp"
+ #include "strata/artifact/exl3_model.hpp"
+@@ -298,7 +299,20 @@ int main(int argc, char** argv) {
+ 
+     // R is both input and output: the new token's embedding replaces the old residual (pos 0 = session_zero).
+     auto put_input = [&](int64_t t, int64_t pos) -> bool {
+-        if (!strata::core::embed_row(model.wt, g, t, d_emb, nullptr, err)) {
++        // Fork's EXL3 branch (its layer.cpp embed_row): token_embd is BF16 in this pack, not an S2/S4/S8
++        // table.  WIP's layer.cpp is shared with upstream `strata` and cannot see the strata-exl3-kernels
++        // symbols, so per the seam design the gather lives on THIS target side - same behavior for EXL3 packs.
++        const strata::core::WeightRef* emb = model.wt.find("token_embd.weight");
++        if (emb != nullptr && (emb->kind == strata::core::WeightKind::Bf16InF32 ||
++                               emb->kind == strata::core::WeightKind::F16InF32)) {
++            if (emb->data == nullptr || d_emb == nullptr || emb->ne0 <= 0 || t < 0 || t >= emb->ne1) {
++                std::fprintf(stderr, "strata-exl3: embed_row: invalid EXL3 embedding pointer or token\n");
++                return false;
++            }
++            const uint16_t* row = (const uint16_t*) emb->data + (size_t) t * (size_t) emb->ne0;
++            strata::kernels::exl3_embed_gather(row, emb->ne0, emb->kind == strata::core::WeightKind::Bf16InF32,
++                                               d_emb, main_cs);
++        } else if (!strata::core::embed_row(model.wt, g, t, d_emb, nullptr, err)) {
+             std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+             return false;
+         }
+-- 
+2.56.1
+

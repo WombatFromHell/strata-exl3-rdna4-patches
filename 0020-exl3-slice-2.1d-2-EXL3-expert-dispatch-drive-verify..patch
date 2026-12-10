@@ -1,0 +1,920 @@
+From 2aefd880fe0a7cf6fa655ec97b87b550226434df Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:28:04 -0700
+Subject: [PATCH 020/118] exl3: slice 2.1d-2 - EXL3 expert-dispatch drive +
+ verify.hpp seam
+
+run/drive.{hpp,cpp}: fork generate.cpp L1104-1814 verbatim-shape (Exl3Drive, drive_exl3_pool,
+drive_exl3_pool_multi, the three verify-graph configurators, kPeerChunkTokens). The seven peer-tier
+call regions sit behind STRATA_HAVE_EXL3_PEER (undefined until Phase 3 ports exl3_peer*.hpp +
+impls); single-GPU and CPU-tier semantics are complete without them.
+
+core/verify.hpp: additive STRATA_EXL3-guarded seam - the fork's VerifyExternalGraph /
+VerifyPeerP2P / VerifyExl3AllResident hook structs and their VerifyHits members, placed at the
+struct END per the weights.hpp rule so TUs compiled without the define keep upstream's exact
+offsets (the fork's first-member external_experts flag moves to the end for that reason).
+
+cmake: drive.cpp joins strata-exl3 with the per-file CUDA/HIP language split. Gate: both HIP dirs
+link, options test all-pass.
+---
+ .pi/PLAN.md                           |  12 +
+ engine/cmake/exl3.cmake               |  12 +-
+ engine/include/strata/core/verify.hpp |  56 +++
+ engine/src/exl3/run/drive.cpp         | 538 ++++++++++++++++++++++++++
+ engine/src/exl3/run/drive.hpp         | 235 +++++++++++
+ 5 files changed, 852 insertions(+), 1 deletion(-)
+ create mode 100644 engine/src/exl3/run/drive.cpp
+ create mode 100644 engine/src/exl3/run/drive.hpp
+
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+index b703ec1e0..a022e23a3 100644
+--- a/engine/cmake/exl3.cmake
++++ b/engine/cmake/exl3.cmake
+@@ -8,7 +8,8 @@
+ # 2.1c adds loader.cpp (Exl3Pack over the model dir - the fork's single-device load path).
+ add_executable(strata-exl3 src/exl3/run/main.cpp src/exl3/run/options.cpp src/exl3/run/loader.cpp
+                            src/kernels/cpu/exl3.cpp   # exl3_pack.cpp's CPU fallback path (:266)
+-                           src/kernels/cpu/exl3_moe.cpp)  # 2.1d-1: Exl3CpuMoe - the drive code's CPU tier
++                           src/kernels/cpu/exl3_moe.cpp   # 2.1d-1: Exl3CpuMoe - the drive code's CPU tier
++                           src/exl3/run/drive.cpp)        # 2.1d-2: EXL3 expert-dispatch drive (fork L1104-1814)
+ target_include_directories(strata-exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ # STRATA_EXL3 marks every TU sharing the EXL3-extended core types (WeightRef.exl3, WeightTable::set/finish -
+ # guarded additive seams in include/strata/core/weights.hpp). The default build never defines it and sees the
+@@ -21,6 +22,15 @@ if(STRATA_EXL3_QWEN4_35B)
+   target_compile_definitions(strata-exl3 PRIVATE STRATA_QWEN4_35B=1)
+ endif()
+ 
++# 2.1d-2: drive.cpp calls cudaGetLastError/cudaError_t directly (the fork's pool callbacks do too);
++# same per-file language split + compat shim exl3_pack.cpp uses.
++if(STRATA_ENABLE_CUDA)
++  set_source_files_properties(src/exl3/run/drive.cpp PROPERTIES LANGUAGE CUDA)
++else()
++  set_source_files_properties(src/exl3/run/drive.cpp PROPERTIES LANGUAGE HIP
++    INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
++endif()
++
+ # ---- slice 1.2: the artifact layer (static lib; fork-first copies, path remap only) ----------------
+ # strata-exl3-artifact archives the EXL3 loader/store TUs. exl3_pack.cpp re-quantizes dense linears to Q8_0 at
+ # load: it needs the vendored ggml headers (compile-only here; the ggml library wiring comes with the first
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index daf0fe7a6..45538e4ae 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -91,6 +91,53 @@ class RemoteExpertOpt;
+ using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
+                              int64_t layer);
+ 
++#if defined(STRATA_EXL3)
++// ---- EXL3 verify seam (additive, target-scoped; fork include/strata/core/verify.hpp L75-120). The
++// default build never defines STRATA_EXL3 and sees this header exactly as upstream shipped it. The
++// hook structs hang off VerifyHits at its END (weights.hpp rule), so TUs compiled without the define
++// keep upstream's exact field offsets.
++
++// Optional device-resident expert provider. Calls made while recording a graph are launch-only.
++// One group/window in flight. publish() snapshots routes and rings; the host provider protects
++// graph hit slots while servicing misses. begin_host() false means an all-hit layer.
++struct VerifyExternalGraph {
++    void* user = nullptr;
++    void (*refresh)(void*, void*) = nullptr;
++    void (*hits)(void*, int, const float*, const int32_t*, int, int, float*, uint32_t, void*) = nullptr;
++    void (*publish)(void*, int, const float*, const int32_t*, int, int, float*, int32_t*,
++                    uint32_t*, uint32_t, void*) = nullptr;
++    const uint32_t* (*skip)(void*) = nullptr;
++    void (*copy_misses)(void*, const float*, float*, int, void*) = nullptr;
++    bool (*begin_host)(void*, int) = nullptr;
++    void (*end_host)(void*, int) = nullptr;
++    // Optional ordered peer transport, consumed on the primary after host misses.
++    void* peer_user = nullptr;
++    void (*copy_peer)(void*, float*, int, const uint32_t*, uint32_t, void*) = nullptr;
++    void (*release_peer)(void*) = nullptr;
++};
++
++struct VerifyPeerP2P {
++    void* user = nullptr;
++    bool (*failed)(void* user) = nullptr;
++    void (*release)(void* user) = nullptr;
++    void (*begin_window)(void* user, int T) = nullptr;
++    void (*capture_latch)(void* user, void* stream) = nullptr;
++    void (*capture_publish)(void* user, int T, int layer, const float* xm, float* parts_out,
++                            const int32_t* ids, int n_tok, int k, int32_t* m_ids,
++                            uint32_t* m_seq, uint32_t ring, void* stream) = nullptr;
++    void (*capture_join)(void* user, int layer, const uint32_t* m_flag, int routes_cap,
++                         float* parts_out, void* stream) = nullptr;
++};
++
++struct VerifyExl3AllResident {
++    void* user = nullptr;
++    bool (*ready)(void* user, void* stream) = nullptr;
++    void (*launch)(void* user, int layer, const float* xm, const int32_t* ids,
++                   int n_tok, int k, float* parts_out, void* stream) = nullptr;
++};
++#endif  // STRATA_EXL3
++
++
+ struct VerifyHits {
+     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
+     const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
+@@ -98,6 +145,15 @@ struct VerifyHits {
+     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
+     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
+     int64_t blob = 0;
++#if defined(STRATA_EXL3)
++    // EXL3 verify seam (fork verify.hpp L114-120): the window's hook providers. The fork carries
++    // external_experts as its FIRST member; it sits here at the END instead so non-EXL3 TUs keep
++    // upstream's offsets (see the seam note above).
++    bool external_experts = false;
++    VerifyExternalGraph external_graph;
++    VerifyPeerP2P peer_p2p;
++    VerifyExl3AllResident exl3_ar;
++#endif
+ };
+ 
+ class Verifier {
+diff --git a/engine/src/exl3/run/drive.cpp b/engine/src/exl3/run/drive.cpp
+new file mode 100644
+index 000000000..5a373b184
+--- /dev/null
++++ b/engine/src/exl3/run/drive.cpp
+@@ -0,0 +1,538 @@
++// engine/src/exl3/run/drive.cpp - see drive.hpp. Fork-first copy of fork generate.cpp L1298-1814;
++// peer-tier call-sites behind STRATA_HAVE_EXL3_PEER (Phase 3).
++#include "drive.hpp"
++
++#include <cstdlib>
++#include <cstring>
++#include <algorithm>
++#include <string>
++
++void drive_exl3_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
++                     int64_t k, float* out) {
++    Exl3Drive* t = (Exl3Drive*) user;
++    { const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) std::fprintf(stderr, "strata generate: prior cuda error before the EXL3 pool: %s\n", cudaGetErrorString(e)); }
++    if (t->stream == nullptr) { std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float)); return; }
++    const int layer = t->cur_layer++;
++    if (t->routing != nullptr && layer >= 0 && layer < (int) strata::core::kCompiledGeometry.n_layers) {
++        const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
++        std::fwrite(rec, sizeof rec, 1, t->routing);
++        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
++        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
++        ++t->routing_calls;
++    }
++    if (t->cpu_hybrid_groups > 0) {
++        drive_exl3_pool_multi(user, x_f, ids, 1, k, out, layer);
++        return;
++    }
++#if defined(STRATA_HAVE_EXL3_PEER)
++    if (t->peer_adapt) t->peer_adapt->observe(layer, ids, (int) k);
++    // ---- STATIC peer tier (see drive_exl3_pool_multi): peer rows launch first, finish into
++    // their destinations before publication; the complement keeps the primary path; any failure
++    // falls through to the FULL primary service - nothing partial is ever published.
++    strata::kernels::Exl3Peer* peer = t->peer;
++    if (peer != nullptr && peer->valid() && k <= (int64_t) t->p_kind.size()) {
++        int64_t n_peer = 0;
++        for (int64_t i = 0; i < k; ++i) {
++            t->p_kind[(size_t) i] = peer->has(layer, ids[i]) ? 2 : -1;
++            n_peer += t->p_kind[(size_t) i] == 2;
++        }
++        if (n_peer > 0) {
++            std::string perr;
++            bool ok = peer->launch(layer, x_f, ids, 1, (int) k, t->p_kind.data(), perr);
++            if (ok && n_peer == k) {
++                ok = peer->finish(out, perr);
++            } else if (ok) {
++                int64_t c = 0;
++                for (int64_t i = 0; i < k; ++i) {
++                    if (t->p_kind[(size_t) i] == 2) continue;
++                    t->p_ids[(size_t) c] = ids[i];
++                    t->p_row[(size_t) c] = i;
++                    ++c;
++                }
++                ok = t->stream->run(layer, x_f, t->p_ids.data(), (int) c, t->p_out.data(), nullptr) &&
++                     peer->finish(out, perr);
++                if (ok)
++                    for (int64_t j = 0; j < c; ++j)
++                        std::memcpy(out + (size_t) t->p_row[(size_t) j] * (size_t) n_embd,
++                                    t->p_out.data() + (size_t) j * (size_t) n_embd,
++                                    (size_t) n_embd * sizeof(float));
++            }
++            if (ok) {
++                t->peer_rows += n_peer;
++                return;
++            }
++            std::fprintf(stderr, "strata generate: the EXL3 peer tier failed at layer %d (%s) - "
++                         "full primary fallback\n", layer, perr.c_str());
++            ++t->peer_fallbacks;
++            // The peer-complement arena has no host bytes for the peer's residents (see the
++            // multi callback's identical guard): refuse the request, never stage PROT_NONE.
++            if (t->resident_peer_arena != nullptr && t->resident_peer_arena->has_gpu_only()) {
++                if (t->failed) *t->failed = true;
++                std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float));
++                std::fprintf(stderr, "strata generate: resident EXL3 peer complement: the peer tier "
++                             "failed and its experts have no host copy - failing the request instead "
++                             "of a file/zero-page fallback\n");
++                return;
++            }
++            peer->close();
++            t->stream->set_owned_elsewhere(nullptr, 0, 0);
++        }
++    }
++#endif  // STRATA_HAVE_EXL3_PEER
++    // ---- The CPU tier's rows (opt-in STRATA_EXL3_CPU_TIER): the stream refuses cache-full
++    // misses (zeroing their rows) and this computes them here, on the host, before the
++    // caller's combine reads `out`.  A CPU failure falls back to the GPU for exactly those
++    // rows - the tier must never break generation.
++    if (t->cpu != nullptr && k <= 64) {
++        uint8_t cpu_rows[64];
++        if (t->stream->run(layer, x_f, ids, (int) k, out, nullptr, cpu_rows)) {
++            int cids[64], ct[64], cr[64];
++            int n = 0;
++            for (int64_t i = 0; i < k; ++i)
++                if (cpu_rows[i] != 0) { cids[n] = ids[i]; ct[n] = 0; cr[n] = (int) i; ++n; }
++            if (n > 0) {
++                bool ok = true;
++                try {
++                    t->cpu->run_rows(layer, x_f, t->n_embd, cids, ct, cr, n, out, t->n_embd);
++                } catch (const std::exception& err) {
++                    std::fprintf(stderr, "strata generate: EXL3 cpu tier failed at layer %d (%s) - gpu fallback\n",
++                                 layer, err.what());
++                    ok = false;
++                }
++                if (!ok && t->stream->run(layer, x_f, cids, n, t->p_out.data(), nullptr))
++                    for (int j = 0; j < n; ++j)
++                        std::memcpy(out + (size_t) cr[j] * (size_t) n_embd,
++                                    t->p_out.data() + (size_t) j * (size_t) n_embd,
++                                    (size_t) n_embd * sizeof(float));
++                else if (!ok) {
++                    if (t->failed) *t->failed = true;
++                    for (int j = 0; j < n; ++j)
++                        std::memset(out + (size_t) cr[j] * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
++                }
++                t->cpu_rows += n;
++            }
++            return;
++        }
++        // the stream itself failed: fall through to the shared failure handling
++        std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float));
++        if (t->failed) *t->failed = true;
++        std::fprintf(stderr, "strata generate: EXL3 expert stream failed at layer %d\n", layer);
++        return;
++    }
++    if (!t->stream->run(layer, x_f, ids, (int) k, out, nullptr)) {
++        if (t->failed) *t->failed = true;
++        std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float));
++        std::fprintf(stderr, "strata generate: EXL3 expert stream failed at layer %d\n", layer);
++    }
++}
++
++void configure_exl3_verify_graph(strata::core::VerifyHits& vh,
++                                 strata::kernels::Exl3ExpertStream* experts, int k,
++                                 strata::kernels::Exl3PeerOutput* peer_output) {
++    const char* flag = std::getenv("STRATA_EXL3_VERIFY_HITS");
++    if (!experts || (!peer_output && (!flag || !flag[0] || flag[0] == '0'))) return;
++    experts->enable_verify_graph(strata::kernels::kVerifyMaxT, k);
++    auto& eg = vh.external_graph;
++    using Stream = strata::kernels::Exl3ExpertStream;
++    eg.user = experts;
++    eg.refresh = [](void* p, void* st) { ((Stream*) p)->refresh_verify_graph(st); };
++    eg.hits = [](void* p, int l, const float* x, const int32_t* ids, int t, int k, float* out,
++                 uint32_t ring, void* st) { ((Stream*) p)->verify_graph_hits(l, x, ids, t, k, out, ring, st); };
++    eg.publish = [](void* p, int l, const float* x, const int32_t* ids, int t, int k,
++                    float* mx, int32_t* mi, uint32_t* seq, uint32_t ring, void* st) {
++        ((Stream*) p)->verify_graph_publish(l, x, ids, t, k, mx, mi, seq, ring, st);
++    };
++    eg.skip = [](void* p) { return ((Stream*) p)->verify_graph_skip(); };
++    eg.copy_misses = [](void* p, const float* mapped, float* out, int routes, void* st) {
++        ((Stream*) p)->verify_graph_copy_misses(mapped, out, routes, st);
++    };
++    eg.begin_host = [](void* p, int l) { return ((Stream*) p)->verify_graph_begin_host(l); };
++    eg.end_host = [](void* p, int l) { ((Stream*) p)->verify_graph_end_host(l); };
++#if defined(STRATA_HAVE_EXL3_PEER)
++    if(peer_output) {
++        eg.peer_user=peer_output;
++        eg.copy_peer=[](void* p,float* parts,int routes,const uint32_t* skip,uint32_t ring,void* st) {
++            ((strata::kernels::Exl3PeerOutput*)p)->copy(parts,routes,skip,ring,st);
++        };
++        eg.release_peer=[](void* p) {((strata::kernels::Exl3PeerOutput*)p)->release();};
++    }
++#endif  // STRATA_HAVE_EXL3_PEER
++}
++
++void configure_exl3_all_resident_graph(strata::core::VerifyHits& vh,
++                                       strata::kernels::Exl3ExpertStream* experts,
++                                       Exl3Drive& drive, int max_t, int k) {
++    if (!experts || drive.peer != nullptr || drive.cpu != nullptr || vh.external_graph.user != nullptr)
++        return;
++    if (!strata::core::exl3_flag("STRATA_EXL3_AR_GRAPH", nullptr, true)) return;
++    if (!experts->enable_all_resident_graph(max_t, k)) return;
++    using Stream = strata::kernels::Exl3ExpertStream;
++    vh.exl3_ar.user = experts;
++    vh.exl3_ar.ready = [](void* p, void* st) { return static_cast<Stream*>(p)->refresh_all_resident_graph(st); };
++    vh.exl3_ar.launch = [](void* p, int l, const float* xm, const int32_t* ids, int n_tok, int k_top,
++                           float* parts_out, void* st) {
++        static_cast<Stream*>(p)->launch_all_resident_graph(l, xm, ids, n_tok, k_top, parts_out, st);
++    };
++}
++#if defined(STRATA_HAVE_EXL3_PEER)
++void configure_exl3_peer_p2p(strata::core::VerifyHits& vh, Exl3Drive& drive, int n_layers) {
++    if (!drive.p2p_active || !drive.peer || !drive.peer->p2p_ready() || vh.external_graph.user != nullptr) return;
++    for (int t = 1; t <= strata::kernels::kVerifyMaxT; ++t)
++        drive.p2p_slots[(size_t) t].assign((size_t) n_layers, Exl3Drive::P2pLayerSlot{});
++    auto& p2p = vh.peer_p2p;
++    p2p.user = &drive;
++    p2p.failed = [](void* u) { return static_cast<Exl3Drive*>(u)->p2p_failed; };
++    p2p.release = [](void* u) { static_cast<Exl3Drive*>(u)->peer->release_p2p_waits(); };
++    p2p.begin_window = [](void* u, int T) {
++        auto* d = static_cast<Exl3Drive*>(u);
++        d->p2p_cur_T = T;
++        uint32_t g = ++d->p2p_win_gen;
++        if (g == 0) g = ++d->p2p_win_gen;
++        *d->peer->p2p_host_win_gen() = g;
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++    };
++    p2p.capture_latch = [](void* u, void* st) {
++        auto* d = static_cast<Exl3Drive*>(u);
++        strata::kernels::exl3_p2p_latch_window_gen(
++            d->peer->p2p_mapped_win_gen(), d->peer->p2p_dev_win_gen(), st);
++    };
++    p2p.capture_publish = [](void* u, int T, int layer, const float* xm, float* parts_out,
++                             const int32_t* ids, int n_tok, int k, int32_t* m_ids,
++                             uint32_t* m_seq, uint32_t ring, void* st) {
++        auto* d = static_cast<Exl3Drive*>(u);
++        d->p2p_slots[(size_t) T][(size_t) layer] = {xm, parts_out};
++        const int embd = (int) d->n_embd;
++        const size_t x_off = (size_t) layer * strata::kernels::kVerifyMaxT * embd;
++        uint16_t* prim_x16 = d->peer->p2p_prim_x16_base() + x_off;
++        uint16_t* peer_x16 = d->peer->p2p_peer_x16_base() + x_off;
++        strata::kernels::exl3_p2p_publish_x16(
++            xm, ids, n_tok * embd, n_tok * k, prim_x16, peer_x16,
++            &d->peer->p2p_peer_x_seq()[layer], d->peer->p2p_dev_win_gen(),
++            m_ids, m_seq, ring, st);
++    };
++    p2p.capture_join = [](void* u, int layer, const uint32_t* m_flag, int routes_cap,
++                          float* parts_out, void* st) {
++        auto* d = static_cast<Exl3Drive*>(u);
++        const uint16_t* parts16 = d->peer->p2p_primary_parts16_base() +
++                                  (size_t) layer * d->peer->p2p_parts16_stride();
++        strata::kernels::exl3_p2p_verify_join_scatter(
++            parts16, &d->peer->p2p_prim_done()[layer], &d->peer->p2p_peer_done()[layer],
++            d->peer->p2p_dev_win_gen(), m_flag, routes_cap, (int) d->n_embd, parts_out, st);
++    };
++}
++#endif  // STRATA_HAVE_EXL3_PEER
++void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t tokens,
++                           int64_t k, float* out, int64_t layer) {
++    auto* drive = (Exl3Drive*) user;
++    auto* experts = drive->for_layer((int) layer);
++    if (!experts || tokens <= 0 || tokens > INT32_MAX || k <= 0 || k > 64) {
++        if (drive->failed) *drive->failed = true;
++        if (drive->stream && tokens > 0 && k > 0)
++            std::memset(out, 0, (size_t) tokens * (size_t) k * (size_t) drive->n_embd * sizeof(float));
++        std::fprintf(stderr, "strata generate: EXL3 window failed at layer %lld\n", (long long) layer);
++        return;
++    }
++#if defined(STRATA_HAVE_EXL3_PEER)
++    if (drive->peer_adapt && !experts->verify_graph_host_active())
++        drive->peer_adapt->observe((int) layer, ids, (int) (tokens * k));
++#endif  // STRATA_HAVE_EXL3_PEER
++#if defined(STRATA_HAVE_EXL3_PEER)
++    struct OutputFrame {
++        strata::kernels::Exl3PeerOutput* output;
++        bool published=false;
++        ~OutputFrame(){if(output && !published) output->empty();}
++    } output_frame{drive->peer_output};
++#endif  // STRATA_HAVE_EXL3_PEER
++    static const bool kProf = [] {
++        const char* v = std::getenv("STRATA_EXL3_PROF");
++        return v && v[0] && v[0] != '0';
++    }();
++    if (experts->verify_graph_host_active())
++        experts->verify_graph_check((int) layer, x_f, ids, (int) tokens, (int) k);
++    if (kProf) drive->prof = true;
++    const Clock::time_point cb0 = kProf ? Clock::now() : Clock::time_point{};
++    auto prof_ms = [](Clock::time_point t0) {
++        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++    };
++#if defined(STRATA_HAVE_EXL3_PEER)
++    // ---- STATIC peer tier: the kind-2 rows LAUNCH on the peer before the primary service and
++    // FINISH (into their own out destinations) before this callback returns - before the
++    // verifier publishes the rows.  The complement keeps the primary path in bounded chunks.
++    // Any peer failure falls through to the FULL primary service below: nothing partial is ever
++    // published, and the tier closes (drains) with its exclusions cleared.
++    strata::kernels::Exl3Peer* peer = drive->peer;
++    auto finish_peer=[&](std::string& error) {
++        const bool ok=drive->peer_output ? peer->finish_deferred(error) : peer->finish(out,error);
++        if(ok && drive->peer_output) output_frame.published=true;
++        return ok;
++    };
++#endif  // STRATA_HAVE_EXL3_PEER
++    const int64_t routes = tokens * k;
++    drive->routes_seen += routes;   // the peer and CPU summaries share the denominator
++#if defined(STRATA_HAVE_EXL3_PEER)
++    if (drive->p2p_active && peer != nullptr && peer->p2p_ready() &&
++        tokens >= 1 && tokens <= strata::kernels::kVerifyMaxT &&
++        layer >= 0 && (size_t) layer < drive->p2p_slots[(size_t) tokens].size() &&
++        drive->p2p_slots[(size_t) tokens][(size_t) layer].xm != nullptr &&
++        routes <= (int64_t) drive->p_kind.size()) {
++        int64_t n_peer = 0;
++        for (int64_t i = 0; i < routes; ++i) {
++            drive->p_kind[(size_t) i] = peer->has(layer, ids[i]) ? 2 : -1;
++            n_peer += drive->p_kind[(size_t) i] == 2;
++        }
++        if (n_peer == 0) ++drive->win_zero;
++        else if (n_peer == routes) ++drive->win_all;
++        else ++drive->win_mixed;
++
++        std::string perr;
++        const Clock::time_point t_launch = kProf ? Clock::now() : Clock::time_point{};
++        bool ok = true;
++        if (n_peer > 0)
++            ok = peer->launch_p2p(layer, ids, (int) tokens, (int) k,
++                                  drive->p_kind.data(), drive->p2p_win_gen, perr);
++        if (kProf) drive->prof_peer_launch_ms += prof_ms(t_launch);
++        if (ok) {
++            const Clock::time_point t_prim = kProf ? Clock::now() : Clock::time_point{};
++            const uint16_t* prim_x16 = peer->p2p_prim_x16_base() +
++                                       (size_t) layer * strata::kernels::kVerifyMaxT * drive->n_embd;
++            uint16_t* prim_parts16 = peer->p2p_primary_parts16_base() +
++                                     (size_t) layer * peer->p2p_parts16_stride();
++            ok = experts->run_multi_complement_p2p(
++                (int) layer, prim_x16, ids, (int) tokens, (int) k, prim_parts16,
++                &peer->p2p_prim_done()[layer], drive->p2p_win_gen,
++                n_peer == 0 ? &peer->p2p_peer_done()[layer] : nullptr);
++            if (kProf) {
++                drive->prof_primary_ms += prof_ms(t_prim);
++                if (n_peer < routes) ++drive->prof_primary_calls;
++            }
++        }
++        if (ok) {
++            drive->peer_rows += n_peer;
++            if (kProf) { drive->prof_cb_ms += prof_ms(cb0); ++drive->prof_cb; }
++            return;
++        }
++        drive->p2p_failed = true;
++        if (drive->failed) *drive->failed = true;
++        std::fprintf(stderr, "strata generate: EXL3 P2P verify failed at layer %lld (%s)\n",
++                     (long long) layer, perr.c_str());
++        return;
++    }
++#endif  // STRATA_HAVE_EXL3_PEER
++#if defined(STRATA_HAVE_EXL3_PEER)
++    if (peer != nullptr && peer->valid() && routes <= (int64_t) drive->p_kind.size()) {
++        int64_t n_peer = 0;
++        for (int64_t i = 0; i < routes; ++i) {
++            drive->p_kind[(size_t) i] = peer->has(layer, ids[i]) ? 2 : -1;
++            n_peer += drive->p_kind[(size_t) i] == 2;
++        }
++        if (n_peer == 0) ++drive->win_zero;
++        else if (n_peer == routes) ++drive->win_all;
++        else ++drive->win_mixed;
++        // STRATA_EXL3_PEER_TRACE=1: unbuffered stderr breadcrumbs around every peer-stage
++        // boundary, so a hung window's LAST line names the stage that never returned.
++        static const bool kPeerTrace = [] {
++            const char* v = std::getenv("STRATA_EXL3_PEER_TRACE");
++            return v && v[0] && v[0] != '0';
++        }();
++        if (kPeerTrace)
++            std::fprintf(stderr, "exl3 peer trace: L%lld tok=%lld k=%lld routes=%lld n_peer=%lld%s\n",
++                         (long long) layer, (long long) tokens, (long long) k, (long long) routes,
++                         (long long) n_peer, n_peer == 0 ? " (no launch)" : "");
++        if (n_peer > 0) {
++            std::string perr;
++            const Clock::time_point t_launch = kProf ? Clock::now() : Clock::time_point{};
++            static const bool peer_sparse = strata::core::exl3_flag("STRATA_EXL3_PEER_SPARSE", nullptr, true);
++            int n_cpu = 0;
++            if (drive->cpu_hybrid_peer && (peer_sparse || experts->verify_graph_host_active())) {
++                n_cpu = drive->cpu_hybrid_start(experts, (int) layer, x_f, ids, (int) tokens, (int) k, out,
++                                                drive->p_kind.data());
++                for (int64_t i = 0; i < routes; ++i) if (n_cpu && drive->cpu_flag[(size_t) i]) {
++                    drive->p_kind[(size_t) i] = -1;
++                    --n_peer;
++                }
++            }
++            if (kPeerTrace) std::fprintf(stderr, "exl3 peer trace: L%lld launch+\n", (long long) layer);
++            bool ok = peer->launch(layer, x_f, ids, (int) tokens, (int) k, drive->p_kind.data(), perr,drive->peer_output);
++            if (kPeerTrace) std::fprintf(stderr, "exl3 peer trace: L%lld launch- ok=%d\n", (long long) layer, (int) ok);
++            if (kProf) drive->prof_peer_launch_ms += prof_ms(t_launch);
++            if (ok && n_peer == routes) {
++                const Clock::time_point t_fin = kProf ? Clock::now() : Clock::time_point{};
++                ok = finish_peer(perr);   // graph transport may defer completion until consumption
++                if (kProf) drive->prof_peer_finish_ms += prof_ms(t_fin);
++            } else if (ok) {
++                if (peer_sparse || experts->verify_graph_host_active()) {
++                    // Preserve token indices and omit owned groups without dummy compute.
++                    const Clock::time_point t_prim = kProf ? Clock::now() : Clock::time_point{};
++                    if (!drive->cpu_hybrid_peer)
++                        n_cpu = drive->cpu_hybrid_start(experts, (int) layer, x_f, ids, (int) tokens, (int) k, out);
++                    ok = experts->run_multi_complement((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr,
++                                                       n_cpu ? drive->cpu_flag.data() : nullptr);
++                    if (kProf) { drive->prof_primary_ms += prof_ms(t_prim); ++drive->prof_primary_calls; }
++                } else {
++                // TRUE compact complement in bounded chunks (<= kPeerChunkTokens routes per
++                // (tokens=c, k=1) call - within the stream's setup token capacity, no callback
++                // allocation and no unchecked caps): each chunk's rows scatter to their own out
++                // destinations; the peer's rows land at theirs via finish().
++                int64_t c = 0;
++                for (int64_t i = 0; i < routes; ++i) {
++                    if (drive->p_kind[(size_t) i] == 2) continue;
++                    std::memcpy(drive->p_x.data() + (size_t) c * (size_t) drive->n_embd,
++                                x_f + (size_t) (i / k) * (size_t) drive->n_embd,
++                                (size_t) drive->n_embd * sizeof(float));   // copied before return
++                    drive->p_ids[(size_t) c] = ids[i];
++                    drive->p_row[(size_t) c] = i;
++                    ++c;
++                }
++                // ONE targeted competing strategy (opt-in STRATA_EXL3_PEER_PADDED=1): ONE
++                // (tokens,k) call per window - the complement rows padded with a non-peer id
++                // (their output is overwritten by finish).  The compact (c,k=1) whole-window
++                // form is UNSAFE: it hangs in the staging join above 8 tokens (demonstrated;
++                // <=8 works), so the default stays the bounded 8-route chunks.
++                static const bool peer_padded = strata::core::exl3_flag("STRATA_EXL3_PEER_PADDED", nullptr, true);
++                if (peer_padded) {
++                    int32_t pad_id = 0;
++                    for (int64_t i = 0; i < routes; ++i)
++                        if (drive->p_kind[(size_t) i] != 2) { pad_id = ids[i]; break; }
++                    for (int64_t i = 0; i < routes; ++i)
++                        drive->p_ids[(size_t) i] = drive->p_kind[(size_t) i] == 2 ? pad_id : ids[i];
++                    const Clock::time_point t_prim = kProf ? Clock::now() : Clock::time_point{};
++                    ok = experts->run_multi((int) layer, x_f, drive->p_ids.data(), (int) tokens, (int) k,
++                                            out, nullptr);
++                    if (kProf) { drive->prof_primary_ms += prof_ms(t_prim); ++drive->prof_primary_calls; }
++                }
++                for (int64_t j = 0; ok && !peer_padded && j < c; j += kPeerChunkTokens) {
++                    const int64_t n = std::min<int64_t>(kPeerChunkTokens, c - j);
++                    const Clock::time_point t_prim = kProf ? Clock::now() : Clock::time_point{};
++                    if (kPeerTrace)
++                        std::fprintf(stderr, "exl3 peer trace: L%lld prim chunk j=%lld n=%lld+\n",
++                                     (long long) layer, (long long) j, (long long) n);
++                    ok = experts->run_multi((int) layer, drive->p_x.data() + (size_t) j * drive->n_embd,
++                            drive->p_ids.data() + j, (int) n, 1,
++                            drive->p_out.data(), nullptr);
++                    if (kProf) { drive->prof_primary_ms += prof_ms(t_prim); ++drive->prof_primary_calls; }
++                    if (kPeerTrace)
++                        std::fprintf(stderr, "exl3 peer trace: L%lld prim chunk j=%lld ok=%d\n",
++                                     (long long) layer, (long long) j, (int) ok);
++                    if (ok)
++                        for (int64_t q = 0; q < n; ++q)   // scatter before the next chunk reuses p_out
++                            std::memcpy(out + (size_t) drive->p_row[(size_t) (j + q)] * (size_t) drive->n_embd,
++                                        drive->p_out.data() + (size_t) q * (size_t) drive->n_embd,
++                                        (size_t) drive->n_embd * sizeof(float));
++                }
++                }
++                const Clock::time_point t_fin = kProf ? Clock::now() : Clock::time_point{};
++                if (kPeerTrace) std::fprintf(stderr, "exl3 peer trace: L%lld finish+\n", (long long) layer);
++                ok = ok && finish_peer(perr);
++                if (kPeerTrace) std::fprintf(stderr, "exl3 peer trace: L%lld finish- ok=%d\n",
++                                             (long long) layer, (int) ok);
++                if (kProf) drive->prof_peer_finish_ms += prof_ms(t_fin);
++            }
++            // Join even after primary/peer failure, before fallback can reuse out.
++            drive->cpu_hybrid_join(n_cpu);
++            if (ok) {
++                drive->peer_rows += n_peer;
++                if (kProf) { drive->prof_cb_ms += prof_ms(cb0); ++drive->prof_cb; }
++                return;
++            }
++            std::fprintf(stderr, "strata generate: the EXL3 peer tier failed at layer %lld (%s) - "
++                         "full primary fallback\n", (long long) layer, perr.c_str());
++            ++drive->peer_fallbacks;
++            // The peer-complement arena holds NO host bytes for the peer's residents: a full
++            // primary fallback would stage PROT_NONE pages (a fault, or worse under a drifted
++            // mapping).  Refuse the request outright - the MiMo peer-complement contract.
++            if (drive->resident_peer_arena != nullptr && drive->resident_peer_arena->has_gpu_only()) {
++                if (drive->failed) *drive->failed = true;
++                std::memset(out, 0, (size_t) drive->n_embd * (size_t) routes * sizeof(float));
++                std::fprintf(stderr, "strata generate: resident EXL3 peer complement: the peer tier "
++                             "failed and its experts have no host copy - failing the request instead "
++                             "of a file/zero-page fallback\n");
++                return;
++            }
++            peer->close();
++            experts->set_owned_elsewhere(nullptr, 0, 0);   // safe mid-run: exclusions drop and the
++                                                           // primary may cache the orphaned pairs
++        }
++    }
++#endif  // STRATA_HAVE_EXL3_PEER
++    const Clock::time_point t_full = kProf ? Clock::now() : Clock::time_point{};
++    // ---- The CPU tier's rows (opt-in STRATA_EXL3_CPU_TIER), OVERLAPPED: classify first (the
++    // refusal decision, no side effects), publish the CPU job on the pool's workers, then run
++    // the GPU part - staging, FFN, D2H of the admitted rows - while the CPU computes the
++    // refused ones, and join.  The two write disjoint rows of `out`; computing them in series
++    // measured slower than the evict-and-upload policy the tier replaces, so the overlap is
++    // the whole point of the shape.
++    bool ran = false;
++    if (drive->cpu_hybrid_groups > 0) {
++        const int n = drive->cpu_hybrid_start(experts, (int) layer, x_f, ids, (int) tokens, (int) k, out);
++        ran = experts->run_multi_complement((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr,
++                                            n ? drive->cpu_flag.data() : nullptr);
++        drive->cpu_hybrid_join(n);
++    } else if (drive->cpu != nullptr && routes <= (int64_t) drive->cpu_flag.size()) {
++        experts->classify((int) layer, ids, (int) tokens, (int) k, drive->cpu_flag.data());
++        int n = 0;
++        for (int64_t i = 0; i < routes; ++i)
++            if (drive->cpu_flag[(size_t) i] != 0) {
++                drive->cpu_ids[(size_t) n] = ids[i];
++                drive->cpu_tok[(size_t) n] = (int) (i / k);
++                drive->cpu_row[(size_t) n] = (int) i;
++                ++n;
++            }
++        if (n > 0) {
++            bool bg_ok = true;
++            try {
++                drive->cpu->run_rows_bg((int) layer, x_f, drive->n_embd, drive->cpu_ids.data(),
++                                        drive->cpu_tok.data(), drive->cpu_row.data(), n, out, drive->n_embd);
++            } catch (const std::exception& err) {
++                std::fprintf(stderr, "strata generate: EXL3 cpu tier failed to start at layer %lld (%s) - "
++                             "gpu fallback for its rows\n", (long long) layer, err.what());
++                bg_ok = false;
++            }
++            ran = experts->run_multi((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr,
++                                     drive->cpu_flag.data());
++            if (bg_ok) {
++                drive->cpu->run_rows_join();
++            } else {
++                // GPU fallback for exactly the refused rows: bounded (c, k=1) chunks into the
++                // preallocated complement buffers, then scatter (the peer complement's shape)
++                bool ok = true;
++                for (int64_t j = 0; j < n; ++j) {
++                    std::memcpy(drive->p_x.data() + (size_t) j * (size_t) drive->n_embd,
++                                x_f + (size_t) drive->cpu_tok[(size_t) j] * (size_t) drive->n_embd,
++                                (size_t) drive->n_embd * sizeof(float));
++                    drive->p_ids[(size_t) j] = drive->cpu_ids[(size_t) j];
++                }
++                for (int64_t j = 0; ok && j < n; j += kPeerChunkTokens) {
++                    const int64_t c = std::min<int64_t>(kPeerChunkTokens, n - j);
++                    if (!experts->run_multi((int) layer, drive->p_x.data() + (size_t) j * drive->n_embd,
++                                            drive->p_ids.data() + j, (int) c, 1, drive->p_out.data(), nullptr))
++                        ok = false;
++                    if (ok)
++                        for (int64_t q = 0; q < c; ++q)
++                            std::memcpy(out + (size_t) drive->cpu_row[(size_t) (j + q)] * (size_t) drive->n_embd,
++                                        drive->p_out.data() + (size_t) q * (size_t) drive->n_embd,
++                                        (size_t) drive->n_embd * sizeof(float));
++                }
++                if (!ok) {
++                    ran = false;
++                    for (int64_t j = 0; j < n; ++j)
++                        std::memset(out + (size_t) drive->cpu_row[(size_t) j] * (size_t) drive->n_embd, 0,
++                                    (size_t) drive->n_embd * sizeof(float));
++                }
++            }
++            drive->cpu_rows += n;
++        } else {
++            ran = experts->run_multi((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr);
++        }
++    } else {
++        ran = experts->run_multi((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr);
++    }
++    if (kProf) { drive->prof_primary_ms += prof_ms(t_full); ++drive->prof_primary_calls; }
++    if (!ran) {
++        if (drive->failed) *drive->failed = true;
++        // Let the verifier drain its wait kernels; the caller rejects this window via the failure latch.
++        if (drive->stream && tokens > 0 && k > 0)
++            std::memset(out, 0, (size_t) tokens * (size_t) k * (size_t) drive->n_embd * sizeof(float));
++        std::fprintf(stderr, "strata generate: EXL3 window failed at layer %lld\n", (long long) layer);
++    }
++    if (kProf) { drive->prof_cb_ms += prof_ms(cb0); ++drive->prof_cb; }
++}
+diff --git a/engine/src/exl3/run/drive.hpp b/engine/src/exl3/run/drive.hpp
+new file mode 100644
+index 000000000..20b6e1e92
+--- /dev/null
++++ b/engine/src/exl3/run/drive.hpp
+@@ -0,0 +1,235 @@
++// engine/src/exl3/run/drive.hpp - EXL3 expert-dispatch drive (slice 2.1d-2).
++// Fork-first copy of the fork src/program/generate.cpp L1104-1814 EXL3 cluster: Exl3Drive +
++// drive_exl3_pool / drive_exl3_pool_multi + the verify-graph configurators. The peer-tier
++// call-sites stay behind STRATA_HAVE_EXL3_PEER (undefined here; Phase 3 ports
++// include/strata/kernels/exl3_peer*.hpp + their impls and defines it) - PLAN's forward-declare
++// rule, prefill.hpp precedent. Single-GPU + CPU-tier semantics are complete without it.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++#include "strata/artifact/exl3_resident.hpp"
++#include "strata/core/exl3_flags.hpp"
++#include "strata/core/geometry.hpp"
++#include "strata/core/verify.hpp"
++#include "strata/kernels/cpu/exl3_moe.hpp"
++#include "strata/kernels/exl3_experts.hpp"
++
++using Clock = std::chrono::steady_clock;   // fork generate.cpp L277
++constexpr int64_t kPeerChunkTokens = 8;   // fork generate.cpp L1098: bounded complement chunks
++
++namespace strata::kernels { class Exl3Peer; class Exl3PeerOutput; class Exl3PeerAdapt; }  // Phase 3
++
++struct Exl3Drive {
++    strata::kernels::Exl3ExpertStream* stream = nullptr;
++    int cur_layer = 0;
++    bool* failed = nullptr;
++    std::vector<strata::kernels::Exl3ExpertStream*> layers;
++    strata::kernels::Exl3Peer* peer = nullptr;
++    strata::kernels::Exl3PeerOutput* peer_output = nullptr;
++    strata::kernels::Exl3PeerAdapt* peer_adapt = nullptr;
++    bool p2p_active = false;
++    bool p2p_failed = false;
++    int p2p_cur_T = 0;
++    uint32_t p2p_win_gen = 0;
++    struct P2pLayerSlot {
++        const float* xm = nullptr;
++        float* parts_out = nullptr;
++    };
++    std::array<std::vector<P2pLayerSlot>, strata::kernels::kVerifyMaxT + 1> p2p_slots{};
++    // Peer-owned experts have no primary fallback in RAM-complement mode.
++    strata::Exl3ResidentBacking* resident_peer_arena = nullptr;
++    int64_t n_embd = strata::core::kCompiledGeometry.n_embd;
++    std::FILE* routing = nullptr;
++    int64_t routing_calls = 0;
++    // peer-tier accounting (printed at shutdown): the smoke must see REAL peer rows, not just
++    // a tier that started
++    int64_t peer_rows = 0, win_mixed = 0, win_all = 0, win_zero = 0, peer_fallbacks = 0;
++    int64_t routes_seen = 0;
++    // STRATA_EXL3_PROF=1 (verification-profile milestone): callback service spans, printed at
++    // shutdown.  HOST-ELAPSED, not CPU time and not additive GPU time: the peer's launch merely
++    // enqueues its work (which then runs concurrently with the primary service), the primary
++    // service is a blocking call whose GPU work overlaps the peer's, and `finish`'s span
++    // CONTAINS the wait for the peer's remaining GPU work.  `other` = callback residual
++    // (route classification, the padded/chunk staging copies, scatter).
++    bool prof = false;
++    int64_t prof_cb = 0, prof_primary_calls = 0;
++    double prof_cb_ms = 0, prof_peer_launch_ms = 0, prof_primary_ms = 0, prof_peer_finish_ms = 0;
++    struct ProfileSnapshot {
++        int64_t calls, primary_calls, routes, peer_rows;
++        double callback_ms, launch_ms, primary_ms, finish_ms;
++    };
++    ProfileSnapshot profile_snapshot() const {
++        return {prof_cb, prof_primary_calls, routes_seen, peer_rows, prof_cb_ms,
++                prof_peer_launch_ms, prof_primary_ms, prof_peer_finish_ms};
++    }
++    void profile_request(const ProfileSnapshot& b) const {
++        const auto a = profile_snapshot();
++        const int64_t calls = a.calls - b.calls;
++        if (!prof || calls <= 0) return;
++        const int64_t routes = a.routes - b.routes, peers = a.peer_rows - b.peer_rows;
++        std::fprintf(stderr, "strata EXL3 request profile: %lld callbacks, %lld primary calls, "
++                     "%lld routes, %lld peer routes (%.2f%%); callback %.3f ms = launch %.3f + "
++                     "primary %.3f + finish %.3f + other %.3f ms/call (inclusive host spans)\n",
++                     (long long) calls, (long long) (a.primary_calls-b.primary_calls),
++                     (long long) routes, (long long) peers, routes ? 100.0*peers/routes : 0.0,
++                     (a.callback_ms-b.callback_ms)/calls, (a.launch_ms-b.launch_ms)/calls,
++                     (a.primary_ms-b.primary_ms)/calls, (a.finish_ms-b.finish_ms)/calls,
++                     ((a.callback_ms-b.callback_ms)-(a.launch_ms-b.launch_ms)-
++                      (a.primary_ms-b.primary_ms)-(a.finish_ms-b.finish_ms))/calls);
++    }
++    ~Exl3Drive() {
++        if (cpu != nullptr && (cpu_rows > 0 || routes_seen > 0))
++            std::fprintf(stderr, "strata generate: EXL3 cpu tier summary: %lld of %lld routed rows computed on "
++                         "the CPU (%.1f%%)\n", (long long) cpu_rows, (long long) routes_seen,
++                         routes_seen > 0 ? 100.0 * (double) cpu_rows / (double) routes_seen : 0.0);
++        if (peer != nullptr || peer_rows > 0)
++            std::fprintf(stderr, "strata generate: EXL3 peer summary: %lld of %lld routed rows computed "
++                         "by the peer (%.1f%%), windows mixed/all/zero %lld/%lld/%lld, %lld fallbacks\n",
++                         (long long) peer_rows, (long long) routes_seen,
++                         routes_seen > 0 ? 100.0 * (double) peer_rows / (double) routes_seen : 0.0,
++                         (long long) win_mixed, (long long) win_all,
++                         (long long) win_zero, (long long) peer_fallbacks);
++        if (prof && prof_cb > 0)
++            std::fprintf(stderr, "strata generate: EXL3 callback profile (%lld layer-calls): host elapsed per "
++                         "call callback %.3f ms = peer launch %.3f + primary service %.3f (%lld calls) + peer "
++                         "finish %.3f + other %.3f (inclusive host spans; peer GPU work overlaps the primary "
++                         "service and its tail hides in finish's wait - NOT additive GPU time)\n",
++                         (long long) prof_cb, prof_cb_ms / (double) prof_cb,
++                         prof_peer_launch_ms / (double) prof_cb, prof_primary_ms / (double) prof_cb,
++                         (long long) prof_primary_calls, prof_peer_finish_ms / (double) prof_cb,
++                         (prof_cb_ms - prof_peer_launch_ms - prof_primary_ms - prof_peer_finish_ms) / (double) prof_cb);
++    }
++    // the split's preallocated callback buffers (NO allocation in a callback): worst window is
++    // 8 tokens x 64 routes; every complement row gets its own x row (k=1 call layout)
++    std::vector<float> p_x, p_out;
++    std::vector<int32_t> p_ids, p_kind;
++    std::vector<int64_t> p_row;
++    void peer_buf_init(int64_t max_routes, int64_t embd) {
++        n_embd = embd;
++        p_x.assign((size_t) max_routes * (size_t) embd, 0.0f);
++        p_out.assign((size_t) max_routes * (size_t) embd, 0.0f);
++        p_ids.assign((size_t) max_routes, 0);
++        p_kind.assign((size_t) max_routes, 0);
++        p_row.assign((size_t) max_routes, 0);
++    }
++    // ---- The EXL3 CPU tier (opt-in STRATA_EXL3_CPU_TIER): the stream's REFUSED rows (cache
++    // full, nothing evicted) are computed on the CPU by the ported exllamav3 kernels - the
++    // GGUF pool's overflow policy.  The service itself lives in the setup scope; the drive
++    // keeps the preallocated per-row tables the callbacks build (again: no allocation there).
++    strata::kernels::cpu::Exl3CpuMoe* cpu = nullptr;
++    std::vector<uint8_t> cpu_flag;   // tokens*k refusal flags from the stream
++    std::vector<int> cpu_ids, cpu_tok, cpu_row;
++    int64_t cpu_rows = 0;
++    int cpu_hybrid_groups = 0;  // opt-in singleton miss quota; native layout avoids cold repacks
++    int cpu_hybrid_min_misses = 4;
++    bool cpu_hybrid_peer = false;
++    int cpu_hybrid_start(strata::kernels::Exl3ExpertStream* experts, int layer,
++                         const float* x, const int32_t* ids, int tokens, int k, float* out,
++                         const int32_t* peer_kind = nullptr) {
++        const int routes = tokens * k;
++        if (!cpu || cpu_hybrid_groups <= 0 || routes > (int) cpu_flag.size()) return 0;
++        float min_res_freq = 0.f;
++        const bool cold_adapt = !cpu_hybrid_peer && experts->cold_adapt_enabled();
++        if (cold_adapt) experts->observe_decode_window(layer, ids, tokens, k, &min_res_freq);
++        if (cpu_hybrid_peer) {
++            if (!peer_kind) return 0;
++            for (int i = 0; i < routes; ++i) cpu_flag[(size_t) i] = peer_kind[i] == 2;
++        } else experts->classify(layer, ids, tokens, k, cpu_flag.data());
++        int misses = 0;
++        for (int i = 0; i < routes; ++i) if (cpu_flag[(size_t) i]) {
++            bool first = true;
++            for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) { first = false; break; }
++            misses += first;
++        }
++        if (!cpu_hybrid_peer && misses < cpu_hybrid_min_misses) return 0;
++        int n = 0;
++        if (cold_adapt) {
++            struct Cand { int route; int tok; float freq; };
++            std::array<Cand, 128> cands;
++            int nc = 0;
++            for (int i = 0; i < routes && nc < (int) cands.size(); ++i) {
++                if (!cpu_flag[(size_t) i]) continue;
++                int reuse = 0;
++                for (int j = 0; j < routes; ++j) reuse += ids[j] == ids[i];
++                if (reuse != 1) continue;   // keep multirow weight reuse on GPU
++                cands[(size_t) nc++] = Cand{i, i / k, experts->expert_frequency(layer, ids[i])};
++            }
++            // Only sort when singleton misses exceed cpu_hybrid_groups: when nc <= cpu_hybrid_groups,
++            // CPU hides all of them behind the GPU hit pass with zero PCIe upload; when nc > cpu_hybrid_groups
++            // (a stale layer), CPU takes the COLDEST / speculative-draft misses while GPU admits the
++            // HOTTEST / committed-token-0 misses into the VRAM cache!
++            if (nc > cpu_hybrid_groups) {
++                std::sort(cands.begin(), cands.begin() + nc, [](const Cand& a, const Cand& b) {
++                    if (a.freq != b.freq) return a.freq < b.freq;
++                    return a.tok > b.tok;
++                });
++            }
++            std::fill(cpu_flag.begin(), cpu_flag.begin() + routes, 0);
++            const int take_n = std::min(nc, cpu_hybrid_groups);
++            for (int ci = 0; ci < take_n; ++ci) {
++                const int i = cands[(size_t) ci].route;
++                cpu_flag[(size_t) i] = 1;
++                cpu_ids[(size_t) n] = ids[i];
++                cpu_tok[(size_t) n] = i / k;
++                cpu_row[(size_t) n++] = i;
++            }
++        } else {
++            for (int i = 0; i < routes; ++i) {
++                bool take = cpu_flag[(size_t) i] != 0 && n < cpu_hybrid_groups;
++                if (take) {
++                    int reuse = 0;
++                    for (int j = 0; j < routes; ++j) reuse += ids[j] == ids[i];
++                    take = reuse == 1;  // keep multirow weight reuse on GPU
++                }
++                cpu_flag[(size_t) i] = take;
++                if (take) {
++                    cpu_ids[(size_t) n] = ids[i]; cpu_tok[(size_t) n] = i / k;
++                    cpu_row[(size_t) n++] = i;
++                }
++            }
++        }
++        if (n) {
++            try {
++                cpu->run_rows_bg(layer, x, n_embd, cpu_ids.data(), cpu_tok.data(),
++                                 cpu_row.data(), n, out, n_embd);
++            } catch (const std::exception& err) {
++                std::fprintf(stderr, "strata EXL3 CPU hybrid: %s; keeping rows on GPU\n", err.what());
++                std::fill(cpu_flag.begin(), cpu_flag.begin() + routes, 0);
++                return 0;
++            }
++        }
++        return n;
++    }
++    void cpu_hybrid_join(int n) {
++        if (n > 0) { cpu->run_rows_join(); cpu_rows += n; }
++    }
++    void cpu_buf_init(int64_t max_routes) {
++        cpu_flag.assign((size_t) max_routes, 0);
++        cpu_ids.assign((size_t) max_routes, 0);
++        cpu_tok.assign((size_t) max_routes, 0);
++        cpu_row.assign((size_t) max_routes, 0);
++    }
++    strata::kernels::Exl3ExpertStream* for_layer(int layer) const {
++        return layers.empty() ? stream : (layer >= 0 && (size_t) layer < layers.size() ? layers[(size_t) layer] : nullptr);
++    }
++};
++
++void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t tokens,
++                           int64_t k, float* out, int64_t layer);
++void drive_exl3_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
++                     int64_t k, float* out);
++void configure_exl3_verify_graph(strata::core::VerifyHits& vh,
++                                 strata::kernels::Exl3ExpertStream* experts, int k,
++                                 strata::kernels::Exl3PeerOutput* peer_output = nullptr);
++void configure_exl3_all_resident_graph(strata::core::VerifyHits& vh,
++                                       strata::kernels::Exl3ExpertStream* experts,
++                                       Exl3Drive& drive, int max_t, int k);
++#if defined(STRATA_HAVE_EXL3_PEER)
++void configure_exl3_peer_p2p(strata::core::VerifyHits& vh, Exl3Drive& drive, int n_layers);
++#endif
+-- 
+2.56.1
+

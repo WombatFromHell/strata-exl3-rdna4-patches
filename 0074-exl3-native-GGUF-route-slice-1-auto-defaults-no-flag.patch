@@ -1,0 +1,98 @@
+From 94ed5136b8d61aaaa3533b12fa71dda8b95be8b8 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:04:03 -0700
+Subject: [PATCH 074/118] exl3: native GGUF route slice 1 - auto defaults, no
+ flags needed. A native (IQ) pack with no --spec/--prefill given runs as if
+ `--spec 2 --prefill auto` were typed (explicit flags win; new
+ spec_set/prefill_given parse flags; forced values fold through the existing
+ suffix-draft and no-borrow-clear machinery, nothing duplicated), and with no
+ --expert-profile a neutral layer-major placement is synthesized in memory so
+ the device residency table builds and the expert cache auto-sizes (mirrors
+ the loaded-profile path; one info line). Probe = native_experts.txt in the
+ pack dir, the layout loader's own native test. Gate: gfx1201, no flags ->
+ rc=0, 9817-slot auto cache, 32 tokens at 62.7 tok/s
+ (slice1-gate-20261208-220135); previously-working routes pass explicit flags
+ or are not native, untouched
+
+Adds .pi/port/gguf-slice1-gate.sh (gate script; parses both 'tokens:' and 'output  :' id lines) and the PLAN.md slice-1 record.
+---
+ .pi/PLAN.md                     | 26 ++++++++++++
+ .pi/port/gguf-slice1-gate.sh    | 71 +++++++++++++++++++++++++++++++++
+ engine/src/program/generate.cpp | 32 ++++++++++++++-
+ 3 files changed, 128 insertions(+), 1 deletion(-)
+ create mode 100644 .pi/port/gguf-slice1-gate.sh
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 27a5cc625..cd43e428a 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1040,6 +1040,8 @@ struct Options {
+ #else
+     int spec = 0;
+ #endif
++    bool spec_set = false;        ///< --spec was on the command line: the native route's default never overrides an explicit window
++    bool prefill_given = false;   ///< --prefill was on the command line: the native route's default never changes the chunking
+     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
+     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
+     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
+@@ -4248,6 +4250,7 @@ int main(int argc, char** argv) {
+             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
+         else if (a == "--prefill") {
+             const std::string v = next("--prefill");
++            o.prefill_given = true;
+             o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
+             // #282: auto:N (N = 16384 or 32768) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
+             const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
+@@ -4286,7 +4289,7 @@ int main(int argc, char** argv) {
+         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
+         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
+         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
+-        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
++        else if (a == "--spec") { o.spec = std::atoi(next("--spec")); o.spec_set = true; }
+         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
+         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
+@@ -5446,6 +5449,22 @@ int main(int argc, char** argv) {
+         }
+     }
+ #endif
++    // Zero-friction native GGUF route (PLAN slice 1): a native (IQ) pack gets its run defaults as if `--spec 2
++    // --prefill auto` were typed; explicit flags win.  The probe is expert_layout_load's own native test
++    // (native_experts.txt in the pack dir) - a malformed file still fails that load below, unchanged.  A forced
++    // spec folds through the suffix-draft blocks below exactly like a typed --spec 2, and a forced prefill auto
++    // is subject to the no-borrow clear just below exactly like a typed one.
++    if (std::filesystem::exists(std::filesystem::path(o.pack) / "native_experts.txt")) {
++        if (!o.spec_set && o.spec < 2) {
++            o.spec = 2;
++            std::fprintf(stderr, "strata generate: native pack: no --spec given, using a verify window of 2 (the minimum this route runs)\n");
++        }
++        if (!o.prefill_given && !o.prefill_auto && o.prefill_chunk <= 0) {
++            o.prefill_auto = true;
++            o.prefill_chunk = o.prefill_auto_max;
++            std::fprintf(stderr, "strata generate: native pack: no --prefill given, prompt chunks size themselves (auto)\n");
++        }
++    }
+     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
+         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
+         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
+@@ -7415,6 +7434,17 @@ int main(int argc, char** argv) {
+         }
+         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
+                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
++    } else if (native_pack) {
++        // Zero-friction native GGUF route (PLAN slice 1a): no --expert-profile on the native route - synthesize a
++        // neutral ranking so the device residency table builds and the expert cache sizes itself.  Placement only;
++        // generation semantics are unchanged.  --expert-profile-save records the measured placement for next time.
++        for (int64_t l = 0; l < g.n_layers; ++l)
++            for (int64_t e = 0; e < g.n_expert; ++e)
++                profile.emplace_back((int32_t) l, (int32_t) e);
++        if (o.expert_cache == 0) o.expert_cache = -1;   // as with a loaded profile: the cache sizes to fit
++        std::fprintf(stderr, "strata generate: native pack: no --expert-profile; neutral placement synthesized "
++                             "(%lld pairs, layer-major): the residency table builds and the cache sizes to fit; "
++                             "--expert-profile-save P records measured placement\n", (long long) profile.size());
+     }
+     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
+     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
+-- 
+2.56.1
+

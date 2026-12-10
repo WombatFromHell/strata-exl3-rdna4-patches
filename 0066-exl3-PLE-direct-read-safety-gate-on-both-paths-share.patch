@@ -1,0 +1,216 @@
+From c7084095cc82a97c450137cd2a984de35c10ebbe Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:59:56 -0700
+Subject: [PATCH 066/118] exl3: PLE direct-read safety gate on both paths -
+ shared PleTable::direct_probe_rows_per_s (moved from generate.cpp's static);
+ slow probe (<15K rows/s) falls through to mmap with a logged warning by
+ default unless --ple-io direct was explicit or STRATA_PLE_AUTO_MMAP=0
+ (warn-only, #2040 SATA lesson); CLI runner gains the same gate after
+ open_exl3; DETAILS.md updated. Verified: 173,942 rows/s '(fine)' keeps direct
+ here; forced-threshold build fell through to mmap end-to-end; restored binary
+ re-confirmed 172,370. Also corrects the perf claim: production default was
+ already direct, so the split's honest win is +1.9% (24.13 vs 23.67), not
+ +2.5%
+
+---
+ .pi/PLAN.md                             | 21 ++++++++
+ .pi/port/ple-gate-test.sh               | 64 +++++++++++++++++++++++++
+ docs/DETAILS.md                         |  2 +-
+ engine/include/strata/kernels/ngram.hpp |  5 ++
+ engine/src/exl3/run/main.cpp            | 25 ++++++++++
+ engine/src/kernels/ngram.cpp            | 30 ++++++++++++
+ engine/src/program/generate.cpp         | 44 ++++-------------
+ 7 files changed, 155 insertions(+), 36 deletions(-)
+ create mode 100755 .pi/port/ple-gate-test.sh
+
+diff --git a/docs/DETAILS.md b/docs/DETAILS.md
+index 242f54be0..c6e477663 100644
+--- a/docs/DETAILS.md
++++ b/docs/DETAILS.md
+@@ -1230,7 +1230,7 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
+ | Per-architecture bitwise sets | sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
+ | `STRATA_ADAPT_CALLBACK_WARMUP` | Linux | `=0` | Starts the GPU host-callback thread before the CPU pool pins the host thread. |
+ | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
+-| `--ple-io direct` | all | `--ple-io ram` or `mmap` | The n-gram table is read unbuffered from the SSD. A startup probe warns when direct reads are slow (under 15K rows/s) but never switches by itself. `STRATA_PLE_AUTO_MMAP=1` brings back the automatic switch to `mmap`. On a rotational disk setup adds `--ple-io ram` when the RAM holds the table. |
++| `--ple-io direct` | all | `--ple-io ram` or `mmap` | The n-gram table is read unbuffered from the SSD. A startup probe (~0.6 s of random row reads) measures it: slow (under 15K rows/s) falls through to `mmap` with a logged warning, so a bad drive degrades speed instead of stalling prompts. An explicit `--ple-io direct` is kept and only warned about; `STRATA_PLE_AUTO_MMAP=0` turns the fall-through off. On a rotational disk setup adds `--ple-io ram` when the RAM holds the table. |
+ | `STRATA_STAGER_SSD` | Linux | `STRATA_STAGER_SSD=1`/`0` forces a profile | A GGUF read in place copies experts with 4 threads when its pages are in the page cache (checked with `mincore` at the first prompt) and with 32 threads and a 128-deep ring when they are on an SSD. `STRATA_STAGER_THREADS` wins. |
+ 
+ `STRATA_STAGER_SLEEP=1` makes the prompt-staging threads sleep while they wait on Windows too (they sleep on Linux and spin on
+diff --git a/engine/include/strata/kernels/ngram.hpp b/engine/include/strata/kernels/ngram.hpp
+index 3cb64d7b2..3a35a4bb1 100644
+--- a/engine/include/strata/kernels/ngram.hpp
++++ b/engine/include/strata/kernels/ngram.hpp
+@@ -226,6 +226,11 @@ public:
+     bool open(const std::string& gguf_path, std::string& err);
+     void close();
+     bool is_open() const;
++
++    /// #1425/#2040-class safety probe for `--ple-io direct`: rows/s of a short cold read (~0.6 s, random rows through
++    /// the same batched reader a prompt chunk uses).  <= 0 when nothing could be measured.  Callers gate direct on it
++    /// and fall through to mmap with a logged warning when it measures slow (unless the mode was asked for explicitly).
++    double direct_probe_rows_per_s();
+     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
+     bool locked() const;
+     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 807f78932..9ed2b857c 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -242,6 +242,31 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata-exl3: %s\n", ple_err.c_str());
+             return 1;
+         }
++
++        // Safety gate (#1425/#2040 class): direct's unbuffered random reads crawl on some drives.  Probe; slow AND
++        // not explicitly asked for -> fall through to mmap with a logged warning.  Explicit --ple-io direct or
++        // STRATA_PLE_AUTO_MMAP=0 keeps direct and only warns.
++        if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
++            constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
++            const double rps = ple_table.direct_probe_rows_per_s();
++            if (rps >= kSlowRowsPerS)
++                std::fprintf(stderr, "strata-exl3: PLE direct read probe: %.0f rows/s (fine)\n", rps);
++            if (rps > 0 && rps < kSlowRowsPerS) {
++                bool auto_mmap = !o.ple_io_explicit;
++                if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am != nullptr && std::atoi(am) == 0) auto_mmap = false;
++                if (auto_mmap) {
++                    std::fprintf(stderr, "strata-exl3: --ple-io direct measures slow here (%.0f rows/s): using mmap instead (--ple-io direct forces it back)\n", rps);
++                    ple_table.close();
++                    pio.mode = strata::kernels::PleIo::Mmap;
++                    if (!ple_table.open_exl3(ple_path, ple_err, pio)) {
++                        std::fprintf(stderr, "strata-exl3: %s\n", ple_err.c_str());
++                        return 1;
++                    }
++                } else {
++                    std::fprintf(stderr, "strata-exl3: WARNING: --ple-io direct measures slow here (%.0f rows/s): a prompt can stall reading layer 1 (#1425 class); --ple-io mmap or ram recommended\n", rps);
++                }
++            }
++        }
+         const strata::core::WeightRef* wk = model.wt.find("blk.1.ple_key.weight");
+         const strata::core::WeightRef* wv = model.wt.find("blk.1.ple_value.weight");
+         const strata::core::WeightRef* wnk = model.wt.find("blk.1.ple_norm_key.weight");
+diff --git a/engine/src/kernels/ngram.cpp b/engine/src/kernels/ngram.cpp
+index 5fccc80f8..e7ea27f39 100644
+--- a/engine/src/kernels/ngram.cpp
++++ b/engine/src/kernels/ngram.cpp
+@@ -12,6 +12,7 @@
+ #include "strata/core/rdna23_opt.hpp"
+ #include "strata/platform/memory.hpp"
+ 
++#include <chrono>
+ #include <cerrno>
+ #include <cmath>
+ #include <cstdio>
+@@ -19,6 +20,7 @@
+ #include <cstring>
+ #include <fstream>
+ #include <limits>
++#include <vector>
+ #include <map>
+ #if !defined(_WIN32)
+ #include <fcntl.h>
+@@ -902,6 +904,34 @@ bool PleTable::collect(float* out2560, std::string& err) {
+     return true;
+ }
+ 
++// #1425 #1549 #1629: --ple-io direct (the default) does unbuffered random reads of the n-gram table; on some drives
++// (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
++// Rows per second of a short cold probe: a few batches of random rows through the same batched reader a prompt chunk
++// uses, stopped after ~0.6 s. Returns <= 0 when nothing could be measured.
++double PleTable::direct_probe_rows_per_s() {
++    const uint64_t n = rows();
++    if (n < 4096) return -1.0;
++    constexpr size_t kTok = 4;   // 64 rows a batch
++    std::vector<uint32_t> probe_rows(kTok * 16);
++    // one token's PLE rows are PLE_N_HEADS x PLE_HEAD_DIM floats = the compiled hidden size (2560 for Flash-Next, 4096 for q4_big): a
++    // buffer of 2560 floats a token was a heap overflow of 24 KB at hidden 4096 (found by an ASan run).
++    std::vector<float> out(kTok * (size_t) PLE_N_HEADS * (size_t) PLE_HEAD_DIM);
++    uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
++    const auto t0 = std::chrono::steady_clock::now();
++    uint64_t done = 0;
++    double el = 0;
++    for (int b = 0; b < 64; ++b) {
++        for (auto& r : probe_rows) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; r = (uint32_t) (x % n); }
++        std::string e;
++        if (!gather_batch(probe_rows.data(), kTok, out.data(), e)) return -1.0;
++        done += probe_rows.size();
++        el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        if (el > 0.6) break;
++    }
++    return el > 0 ? (double) done / el : -1.0;
++}
++
++
+ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index deecc8759..6c63b9bcb 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -3526,33 +3526,6 @@ std::string nibble_refusal(const Options& o) {
+ 
+ }  // namespace
+ 
+-// #1425 #1549 #1629: --ple-io direct (the default) does unbuffered random reads of the n-gram table; on some drives
+-// (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
+-// Rows per second of a short cold probe: a few batches of random rows through the same batched reader a prompt chunk
+-// uses, stopped after ~0.6 s. Returns <= 0 when nothing could be measured.
+-static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
+-    const uint64_t n = t.rows();
+-    if (n < 4096) return -1.0;
+-    constexpr size_t kTok = 4;   // 64 rows a batch
+-    std::vector<uint32_t> rows(kTok * 16);
+-    // one token's PLE rows are PLE_N_HEADS x PLE_HEAD_DIM floats = the compiled hidden size (2560 for Flash-Next, 4096 for q4_big): a
+-    // buffer of 2560 floats a token was a heap overflow of 24 KB at hidden 4096 (found by an ASan run; on Metal it landed in Apple's
+-    // shader-cache objects and the first pipeline of the first window died in MTLCompilerFSCache::getElementImpl)
+-    std::vector<float> out(kTok * (size_t) strata::kernels::PLE_N_HEADS * (size_t) strata::kernels::PLE_HEAD_DIM);
+-    uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
+-    const auto t0 = std::chrono::steady_clock::now();
+-    uint64_t done = 0;
+-    double el = 0;
+-    for (int b = 0; b < 64; ++b) {
+-        for (auto& r : rows) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; r = (uint32_t) (x % n); }
+-        std::string e;
+-        if (!t.gather_batch(rows.data(), kTok, out.data(), e)) return -1.0;
+-        done += rows.size();
+-        el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+-        if (el > 0.6) break;
+-    }
+-    return el > 0 ? (double) done / el : -1.0;
+-}
+ 
+ #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+ // The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
+@@ -6916,20 +6889,21 @@ int main(int argc, char** argv) {
+                 }
+             }
+         }
+-        // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
+-        // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
++        // Gate, not only a warning: when the default direct reads measure slow, fall through to the mapped reads
++        // (40-100x faster on the reporters' drives).  An explicit --ple-io direct is kept and only warned about,
++        // and STRATA_PLE_AUTO_MMAP=0 turns the fall-through off.
+         if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
+             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
+-            const double rps = ple_direct_rows_per_s(ple_table);
++            const double rps = ple_table.direct_probe_rows_per_s();
+             if (rps >= kSlowRowsPerS)
+                 std::fprintf(stderr, "strata generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
+             if (rps > 0 && rps < kSlowRowsPerS) {
+-                // #1984 #1971 #2040: on no platform is the switch made on its own.  Windows: the mapped reads stalled prompts (the first chunk waits for 16 serial page faults
+-                // a token from a cold table with no progress mark).  Linux SATA SSD: the 15K rows/s bar is NVMe-calibrated, a SATA SSD
+-                // tops out at 10-14K with direct's 16 reads in flight and mapped reads were 7x slower.  The switch is only made when asked for
+-                // (STRATA_PLE_AUTO_MMAP=1, the 0.1.42 behaviour); otherwise the slow probe warns and direct is kept.
++                // #1984 #1971 #2040 history: Windows mapped reads stalled prompts (the first chunk waits for 16 serial page faults
++                // a token from a cold table with no progress mark); on a Linux SATA SSD the 15K rows/s bar is NVMe-calibrated and
++                // mapped reads were 7x slower.  So the fall-through is the default only for runs that did NOT ask for a mode;
++                // an explicit --ple-io direct (or STRATA_PLE_AUTO_MMAP=0) keeps direct and warns instead.
+                 bool auto_mmap = !o.ple_io_explicit;
+-                if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
++                if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am != nullptr && std::atoi(am) == 0) auto_mmap = false;
+                 if (auto_mmap) {
+                     std::fprintf(stderr, "strata generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
+                                          "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "
+-- 
+2.56.1
+

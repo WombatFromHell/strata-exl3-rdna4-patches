@@ -1,0 +1,77 @@
+From d2ae513609dec10943cd1f9bde3a36494fd1e35b Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:55:04 -0700
+Subject: [PATCH 049/118] exl3: STRATA_EXL3_DETERMINISTIC=1 routes packed
+ decode waves through Partials+postscale (fixed-order fold, no float
+ atomicAdd) - opt-in bitwise-deterministic parity arm; default byte-identical
+
+---
+ .pi/PLAN.md                     | 12 +++++++++++
+ engine/src/kernels/cuda/exl3.cu | 37 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/kernels/cuda/exl3.cu b/engine/src/kernels/cuda/exl3.cu
+index 88e12af14..a6d5d9a01 100644
+--- a/engine/src/kernels/cuda/exl3.cu
++++ b/engine/src/kernels/cuda/exl3.cu
+@@ -2350,6 +2350,17 @@ Exl3MoeWorkspace& fallback_moe_workspace(cudaStream_t stream) {
+     return *item;
+ }
+ 
++// STRATA_EXL3_DETERMINISTIC=1 (read once): packed decode waves (input_rows==null) fold their K
++// partitions through Partials + postscale in fixed order instead of per-column float atomicAdd -
++// bitwise deterministic across runs.  Opt-in parity arm; the default path stays byte-identical.
++inline bool exl3_deterministic() {
++    static const bool v = [] {
++        const char* value = std::getenv("STRATA_EXL3_DETERMINISTIC");
++        return value && value[0] && value[0] != '0';
++    }();
++    return v;
++}
++
+ // The device-only tail of the FFN: descriptors are ALREADY in device memory (uploaded by the host
+ // callers, or gathered from a device slot table by the graph-side entry below).  Everything from
+ // here on is launch-only, so a captured graph can replay it without host interaction.
+@@ -2521,6 +2532,29 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
+                 gemv_batched_kernel<GEMV_T, true, Masked, B8><<<grid, 256, 0, st>>>(d_xh, mats, d_pinv, w.partials.p);
+             });
+             postscale_batched_kernel<Masked><<<dim3(outputs / HAD, n_experts), HAD, 0, st>>>(w.partials.p, mats, out, outputs, parts);
++        } else if (exl3_deterministic()) {
++            // STRATA_EXL3_DETERMINISTIC=1: the same launches with Partials=true - each K partition
++            // writes its own partials slab and postscale folds them in fixed p order, so a route's
++            // result cannot depend on block scheduling.  Bitwise deterministic across runs;
++            // ULP-level differences from the atomicAdd path below are expected (parity arm).
++#if defined(STRATA_WMMA_GFX11)
++            if (rdna == 1)
++                band8_dispatch(band8, [&](auto b8) {
++                    constexpr bool B8 = decltype(b8)::value;
++                    gemv_batched_rdna_kernel<GEMV_T, true, 1, false, false, false, false, B8><<<grid, 256, 0, st>>>(d_xh, d_xh16, mats, d_pinv, w.partials.p);
++                });
++            else if (rdna == 2)
++                band8_dispatch(band8, [&](auto b8) {
++                    constexpr bool B8 = decltype(b8)::value;
++                    gemv_batched_rdna_kernel<GEMV_T, true, 2, false, false, false, false, B8><<<grid, 256, 0, st>>>(d_xh, d_xh16, mats, d_pinv, w.partials.p);
++                });
++            else
++#endif
++            band8_dispatch(band8, [&](auto b8) {
++                constexpr bool B8 = decltype(b8)::value;
++                gemv_batched_kernel<GEMV_T, true, false, B8><<<grid, 256, 0, st>>>(d_xh, mats, d_pinv, w.partials.p);
++            });
++            postscale_batched_kernel<<<dim3(outputs / HAD, n_experts), HAD, 0, st>>>(w.partials.p, mats, out, outputs, parts);
+         } else {
+ #if defined(STRATA_WMMA_GFX11)
+             if (rdna == 1)
+@@ -2612,7 +2646,8 @@ uint16_t* moe_run_experts(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat*
+     const int ff = gate[0].nj * 16;
+     const int n = down[0].nj * 16;
+     auto& owner = workspace ? *workspace : fallback_moe_workspace(st);
+-    owner.reserve(n_experts, k, ff, n, input_rows != nullptr);
++    // deterministic packed waves read the Partials scratch: reserve it like the indexed path
++    owner.reserve(n_experts, k, ff, n, input_rows != nullptr || exl3_deterministic());
+     auto& w = owner.implementation();
+     Exl3Mat* d_gate = plan ? const_cast<Exl3Mat*>(plan->gate) : w.gate.p;
+     Exl3Mat* d_up = plan ? const_cast<Exl3Mat*>(plan->up) : w.up.p;
+-- 
+2.56.1
+

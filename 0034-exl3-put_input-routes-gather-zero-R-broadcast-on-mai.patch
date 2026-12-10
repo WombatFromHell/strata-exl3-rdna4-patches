@@ -1,0 +1,38 @@
+From b454623d5d5f24c1d248a5e5f175e9cc15625ff7 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:08:20 -0700
+Subject: [PATCH 034/118] exl3: put_input routes gather/zero/R-broadcast on
+ main_cs (fork token_stream parity; legacy-default-stream race explained the
+ pos-2 divergence + run-to-run drift)
+
+---
+ engine/src/exl3/run/main.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index d2faf0de1..5d5be8765 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -312,16 +312,16 @@ int main(int argc, char** argv) {
+             const uint16_t* row = (const uint16_t*) emb->data + (size_t) t * (size_t) emb->ne0;
+             strata::kernels::exl3_embed_gather(row, emb->ne0, emb->kind == strata::core::WeightKind::Bf16InF32,
+                                                d_emb, main_cs);
+-        } else if (!strata::core::embed_row(model.wt, g, t, d_emb, nullptr, err)) {
++        } else if (!strata::core::embed_row(model.wt, g, t, d_emb, main_cs, err)) {
+             std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+             return false;
+         }
+         if (pos == 0) {
+-            strata::core::session_zero(ss, g, d_emb, nullptr);
++            strata::core::session_zero(ss, g, d_emb, main_cs);
+         } else {
+             for (int64_t c = 0; c < g.hc; ++c)
+                 if (cudaMemcpyAsync(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4,
+-                                    cudaMemcpyDeviceToDevice) != cudaSuccess) {
++                                    cudaMemcpyDeviceToDevice, (cudaStream_t) main_cs) != cudaSuccess) {
+                     std::fprintf(stderr, "strata-exl3: the residual broadcast failed\n");
+                     return false;
+                 }
+-- 
+2.56.1
+

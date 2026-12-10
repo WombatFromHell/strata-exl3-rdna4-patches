@@ -1,0 +1,121 @@
+From d8a512953f5bab13d9362304446c46a0e3af8f4f Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:01:41 -0700
+Subject: [PATCH 115/118] Revert "feat(serve): HIP EXL3 route plans
+ resident-expert layers on the device by default (R1b)"
+
+This reverts commit ae540837b16cf9a7b8b833fd835d780bfa28d253.
+---
+ terminal/serve/qwen4_kind.py                  | 16 -----
+ terminal/serve/server.py                      |  1 -
+ .../tests/terminal/test_qwen4_device_plan.py  | 58 -------------------
+ 3 files changed, 75 deletions(-)
+ delete mode 100644 terminal/tests/terminal/test_qwen4_device_plan.py
+
+diff --git a/terminal/serve/qwen4_kind.py b/terminal/serve/qwen4_kind.py
+index 3a69a7e83..e778a7e06 100644
+--- a/terminal/serve/qwen4_kind.py
++++ b/terminal/serve/qwen4_kind.py
+@@ -565,22 +565,6 @@ def with_verify_async_env(cfg: dict | None, env: dict, *, windows: bool | None =
+     return env
+ 
+ 
+-DEVICE_PLAN_ENV = "STRATA_VERIFY_DEVICE_PLAN"
+-DEVICE_PLAN_NOTE = ("EXL3 on HIP: layers whose experts are all resident are planned on the device (STRATA_VERIFY_DEVICE_PLAN=1). Measured +19% tok/s on Qwen4-35B-A3B EXL3 / RX 9000 (gfx1201), tokens unchanged. STRATA_VERIFY_DEVICE_PLAN=0 in this model's environment turns it off.")
+-
+-
+-def with_device_plan_env(cfg: dict | None, env: dict, *, announce: bool = True) -> dict:
+-    """`env` with STRATA_VERIFY_DEVICE_PLAN=1 for an EXL3 start of the HIP engine, when nothing names it (the person's own value, 0 included, and the run config's env stay).
+-
+-    E-6 splits the per-layer round trip at the ring: once the ring is seen the GPU sits idle while the host builds the next layer's plan. A layer whose routed experts are all resident is planned on the device instead, dropping those host round-trips. Measured on Qwen4-35B-A3B EXL3 (turboderp), HIP, RX 9000 (gfx1201): 27.2 -> 32.5 tok/s warm (+19%), ms_host/pos 16.67 -> 10.99, tokens byte-identical. The SYCL serve path already enables it; this gives the HIP EXL3 route the same default."""
+-    if "--exl3" not in [str(a) for a in (cfg or {}).get("args") or []] or str((cfg or {}).get("backend") or "").lower() != "hip" or DEVICE_PLAN_ENV in env:
+-        return env
+-    env[DEVICE_PLAN_ENV] = "1"
+-    if announce:
+-        print(f"[strata] {DEVICE_PLAN_NOTE}", flush=True)
+-    return env
+-
+-
+ def _is_windows() -> bool:
+     return os.name == "nt"
+ 
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index a6c279398..b04f54a7c 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -4443,7 +4443,6 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
+     # 0.2.17 (owner 11-19): the route tail skip is Off unless the person turned it on (STRATA_ROUTE_TAIL_SKIP=7 in the config or in their own environment).
+     # The engine's own rule for an unset value is rank 7, so an unset one is set to 0 here, for a config made before 0.2.17 too.
+     qwen4_kind.with_verify_async_env(cfg, env)       # #7967: a Windows Radeon RX 9000 launches the verify window from a helper thread (a value of the person's stays)
+-    qwen4_kind.with_device_plan_env(cfg, env)            # R1b: the HIP EXL3 route plans resident-expert layers on the device by default (a value of the person's stays)
+     speed_switches.engine_env_defaults(env)
+     pre26_metal_defaults(env, cfg)
+     # Strict offline reaches children through the environment, because a tool subprocess or a model
+diff --git a/terminal/tests/terminal/test_qwen4_device_plan.py b/terminal/tests/terminal/test_qwen4_device_plan.py
+deleted file mode 100644
+index 661a2f677..000000000
+--- a/terminal/tests/terminal/test_qwen4_device_plan.py
++++ /dev/null
+@@ -1,58 +0,0 @@
+-"""R1b: an EXL3 start of the HIP engine gets STRATA_VERIFY_DEVICE_PLAN=1 by default.
+-
+-E-6 plans a layer whose routed experts are all resident on the device instead of waiting for a host-built plan, which drops the host round-trips where the GPU would sit idle. Measured on Qwen4-35B-A3B EXL3 (turboderp), HIP, RX 9000 (gfx1201): 27.2 -> 32.5 tok/s warm (+19%), ms_host/pos 16.67 -> 10.99, tokens byte-identical. The GGUF route (no --exl3), other backends, and a value the person set (0 included) are untouched.
+-
+-    python -m pytest tests/terminal/test_qwen4_device_plan.py
+-"""
+-from __future__ import annotations
+-
+-import sys
+-import unittest
+-from pathlib import Path
+-from unittest import mock
+-
+-TERMINAL = Path(__file__).resolve().parents[2]
+-if str(TERMINAL) not in sys.path:
+-    sys.path.insert(0, str(TERMINAL))
+-
+-from serve import qwen4_kind as K  # noqa: E402
+-
+-CFG = {"exe": "component:strata-engine", "backend": "hip", "args": ["--exl3", "/m/Qwen4-35B-A3B-EXL3-3.65bpw-turboderp"]}
+-
+-
+-class DevicePlan(unittest.TestCase):
+-    def env(self, cfg=None, env=None, **kw):
+-        kw.setdefault("announce", False)
+-        return K.with_device_plan_env(CFG if cfg is None else cfg, {} if env is None else env, **kw)
+-
+-    def test_an_exl3_hip_start_gets_the_switch_once(self):
+-        self.assertEqual(self.env(), {"STRATA_VERIFY_DEVICE_PLAN": "1"})
+-        with mock.patch("builtins.print") as printed:
+-            self.env(announce=True)
+-        self.assertEqual(printed.call_count, 1)
+-        self.assertIn("planned on the device", printed.call_args[0][0])
+-
+-    def test_the_persons_value_and_the_configs_stay(self):
+-        for value in ("0", "1", "", "off"):
+-            self.assertEqual(self.env(env={"STRATA_VERIFY_DEVICE_PLAN": value}), {"STRATA_VERIFY_DEVICE_PLAN": value}, value)
+-
+-    def test_nothing_else_is_touched(self):
+-        self.assertEqual(self.env(cfg=dict(CFG, args=["--model", "x.gguf"])), {})          # the GGUF route: no --exl3
+-        self.assertEqual(self.env(cfg=dict(CFG, backend="cuda")), {})
+-        self.assertEqual(self.env(cfg=dict(CFG, backend="metal")), {})
+-        self.assertEqual(self.env(cfg=dict(CFG, backend="HIP")), {"STRATA_VERIFY_DEVICE_PLAN": "1"})   # case-insensitive
+-        self.assertEqual(K.with_device_plan_env(None, {}, announce=False), {})
+-
+-    def test_child_env_carries_it(self):
+-        import os
+-        from serve import server
+-        with mock.patch.dict("os.environ", {}, clear=False):
+-            os.environ.pop("STRATA_VERIFY_DEVICE_PLAN", None)
+-            self.assertEqual(server.child_env(dict(CFG)).get("STRATA_VERIFY_DEVICE_PLAN"), "1")
+-            self.assertEqual(server.child_env(dict(CFG, env={"STRATA_VERIFY_DEVICE_PLAN": "0"})).get("STRATA_VERIFY_DEVICE_PLAN"), "0")
+-            os.environ["STRATA_VERIFY_DEVICE_PLAN"] = "0"                                  # the person's own environment
+-            self.assertEqual(server.child_env(dict(CFG)).get("STRATA_VERIFY_DEVICE_PLAN"), "0")
+-
+-
+-if __name__ == "__main__":
+-    unittest.main()
+\ No newline at end of file
+-- 
+2.56.1
+

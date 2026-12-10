@@ -1,0 +1,49 @@
+From 2dd4919156fa5f0a6f4715af5036b2fb56644fb6 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:20:03 -0700
+Subject: [PATCH 118/118] exl3 run: multi-request lifecycle test (A2b)
+
+Two sequential GENs in one resident process, each to its own DONE. The
+no-reload property is structural (session setup precedes serve_loop) and the
+clean-slate property is session_zero at pos 0 of every run_once: R, GDN
+recurrence + conv history, QSA cache/indexer and the PLE hist/token window all
+reset there.
+---
+ engine/src/exl3/run/serve_test.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/engine/src/exl3/run/serve_test.cpp b/engine/src/exl3/run/serve_test.cpp
+index 46600495e..29bda857f 100644
+--- a/engine/src/exl3/run/serve_test.cpp
++++ b/engine/src/exl3/run/serve_test.cpp
+@@ -180,6 +180,18 @@ void test_parse_gen_keys() {
+     check(!strata::exl3::run::parse_gen_line("GEN x 1", defaults, r, err), "non-numeric max_new is refused");
+ }
+ 
++// A2b: sequential requests in ONE resident process - the second prompt runs to its own DONE without
++// any reload between them (the engine's load-once is structural: setup happens before serve_loop).
++void test_sequential_requests() {
++    const std::string text = run_loop(env(), "GEN 1 5\nGEN 2 6,7\nQUIT\n");
++    check(text.find("DONE 1 1 ") != std::string::npos, "first request reports its own DONE");
++    check(text.find("DONE 2 2 ") != std::string::npos, "second request runs after the first");
++    const auto first = text.find("T 500\n");
++    const auto last = text.rfind("T 500\n");
++    check(first != std::string::npos && first != last, "both requests streamed through the same T lines");
++}
++
++
+ }  // namespace
+ 
+ int main() {
+@@ -191,6 +203,8 @@ int main() {
+     test_cancel_mid_request();
+     test_quit_mid_request();
+     test_failed_request_no_done();
++    test_sequential_requests();
++
+     test_parse_gen_keys();
+     if (failures == 0) std::fputs("serve_test: all pass\n", stderr);
+     return failures;
+-- 
+2.56.1
+

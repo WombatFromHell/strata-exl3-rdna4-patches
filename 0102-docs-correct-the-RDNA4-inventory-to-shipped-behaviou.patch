@@ -1,0 +1,85 @@
+From 1238d2118f4ab2d156295ce4ea1f3730373b1f4a Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:06:54 -0700
+Subject: [PATCH 102/118] docs: correct the RDNA4 inventory to shipped
+ behaviour + record the default-policy review (D1 open) - HEAD_MIX_MULTI is
+ exact and already default; SELECT_WMMA+floor and MMQ_KQ are disclosed Linux
+ defaults, strict 'quality -> opt-in' reading would flip them (decision
+ pending); 9 of 31 EXL3 applier knobs have no reader in this tree; HIP_WMMA is
+ gfx12 default since 148-amd; MMQ_KQ inert on GSQ-RCO/IQ3_XXS targets
+
+---
+ .pi/PLAN.md               |  7 +++++++
+ .pi/port/IMPL_PLAN.md     |  9 ++++++++-
+ docs/RDNA4_PERFORMANCE.md | 38 ++++++++++++++++++++++----------------
+ 3 files changed, 37 insertions(+), 17 deletions(-)
+
+diff --git a/docs/RDNA4_PERFORMANCE.md b/docs/RDNA4_PERFORMANCE.md
+index 5f6876587..e722b333e 100644
+--- a/docs/RDNA4_PERFORMANCE.md
++++ b/docs/RDNA4_PERFORMANCE.md
+@@ -33,31 +33,33 @@ automatically. The EXL3 path does not get them yet (§3).
+ | `STRATA_SMALL_UNR` | 3 | constant-trip loads (AMD-Q p620, R9700, IQ3_S) | "same arithmetic in the same order (kernel hashes equal)" |
+ | `STRATA_GR_Q32_G` | 2 | router-shaped bf16 read | same |
+ | `STRATA_GR_Q8_PFS` | 1 | Q8 hyper-connection read ordering | same |
++| `STRATA_HEAD_MIX_MULTI` | 1 | final hyper-connection mixer fused into one read (exact extra, gfx12_extra.hpp) | R9700 p620 IQ3_S: json_extract +0.82%, agent +0.63%; greedy ids identical in 16/16 and 15/16 request sets |
+ 
+ Off switches, all documented in the source: `STRATA_GFX12_DEFAULTS=0`, `STRATA_DEFAULTS=026` (the
+ v0.2.6 prompt-half-only table), and a variable the user sets is never overridden.
+ 
+-## 2. Opt-in options (never auto-applied by this series)
++## 2. Value-changing options — on by default on Linux gfx12, with disclosure
+ 
+-Each of these can be dropped alone; that is why they live apart from the default table.
++On Linux gfx12 these are applied at startup by `gfx12_value_changing_env()` (arch_defaults.cpp), each
++with a one-line disclosure and a one-variable opt-out; `STRATA_GFX12_DEFAULTS=0` turns them all off.
++On Windows they stay off until tested there. An open policy decision (D1, tracked with the series) asks
++whether the two answer-changing entries below should instead become explicit opt-in; this page describes
++the shipped behaviour until that lands.
+ 
+-- **`STRATA_HEAD_MIX_MULTI=1`** — exact, bit for bit the same answers (gfx12_extra.hpp:5-10). The
+-  final hyper-connection mixer fused into one `fused_gr_read_multi`. R9700 (p620, IQ3_S, serve,
+-  interleaved pairs): json_extract +0.82% (6/8 pairs), agent +0.63% (6/8), code_py -0.96% (3/8; that
+-  prompt's own A/A noise band is ±3.5% a pair); greedy ids identical in 16/16 and 15/16 request sets.
+ - **`STRATA_SELECT_WMMA=1` + `STRATA_SELECT_ALT_MIN_TOKENS=28672`** — the matrix-core QSA block
+-  scorer for chunks whose context is at least 28,672 tokens. Below the floor it is bit-identical to
+-  the warp kernel (first-token KL 0.00000 on twelve 8K-24K prompts). Above it the values move:
+-  first-token KL mean 0.0018, max 0.0055, top-1 preserved 7/7, needle recall 25/25 at 8K..96K × 5
+-  depths. Speed with the floor (R9700, prompt tok/s vs unset): 32K +1.83% (3/3), 98K +5.74% (3/3,
+-  steady). Because long-context answers are not bit-identical, this series keeps it opt-in and
+-  excludes it from the EXL3 auto-set (§3). Without the floor the speed is larger (32K +4.5..6.0%,
+-  98K +6.9..7.3%) but values change from 8K up — not recommended under any policy this series uses.
++  scorer, on by default for chunks whose context is at least 28,672 tokens. Below the floor it is
++  bit-identical to the warp kernel (first-token KL 0.00000 on twelve 8K-24K prompts). Above it the
++  values move: first-token KL mean 0.0018, max 0.0055, top-1 preserved 7/7, needle recall 25/25 at
++  8K..96K × 5 depths. Speed with the floor (R9700, prompt tok/s vs unset): 32K +1.83% (3/3), 98K
++  +5.74% (3/3, steady). Startup prints the KL note and the opt-out (`STRATA_SELECT_WMMA=0`). Without
++  the floor the speed is larger (32K +4.5..6.0%, 98K +6.9..7.3%) but values change from 8K up — not
++  recommended under any policy this series uses.
+ - **`STRATA_MMQ_KQ=1`** (Linux only) — K-quant experts of UD-Q4/Q5/Q6_K_XL GGUF packs run their
+   prompt products on llama.cpp's MMQ kernels instead of dequantize-to-FP16 + hipBLASLt. R9700
+   (UD-Q4_K_XL, serve): prompt 4K +10.3%, 8K +14.3%, 32K +16.8%; first-token KL against the FP16 path
+-  0.031 (top-1 23/24). Changes answers → opt-in. A pack without K-quant experts (IQ3_S, IQ3_XXS
+-  GSQ-RCO) never reads the variable, so it is inert there.
++  0.031 (top-1 23/24). On by default on Linux for K-quant packs, disclosed at startup with its opt-out
++  (`STRATA_MMQ_KQ=0`). A pack without K-quant experts — IQ3_S and the IQ3_XXS GSQ-RCO files this port
++  targets — never reads the variable, so it is inert there.
+ - **Padded GEMM row strides + hipBLASLt tuning tables** — `STRATA_PF_GEMM` / `STRATA_PF_PAD` with
+   the in-tree `gfx1201-hipblaslt-100202.txt` / `-100500.txt`. Whether the table actually loads at
+   deployment on a given runtime is an open verification item (§4), not a claim.
+@@ -77,7 +79,11 @@ The planned wiring (phase 1 of the port's multi-phase implementation plan, track
+   (`kv_mode == 1`), as fork `b84fe266c` does — that commit hides 524K-token streamed prefill
+   kv_stage overhead from 6,161 ms to 3 ms (RX 7900 XTX); transfer scheduling only, arithmetic
+   untouched;
+-- keep `STRATA_SELECT_WMMA` out of the auto-set per §2.
++- `STRATA_SELECT_WMMA` is in the fork's applier set; whether the EXL3 wiring keeps it or drops it
++  follows the open policy decision (D1) above.
++- Nine of the applier's knobs have no reader in this tree (`STRATA_EXL3_PEER_*`, `STRATA_DF2_MIN_P`,
++  `STRATA_HC_NO_FLOAT_ATTN`, `STRATA_PF_QSA_SPLIT_NORM`): dead env, inert if set. The wiring keeps the
++  applier byte-identical to the fork; the parity gate is what decides the live members.
+ 
+ Exactness basis for the set: `STRATA_EXL3_RDNA=1` keeps decode_mul1's exact fp32 arithmetic
+ (bit-identical to the scalar path, exl3.cu:1031); the remaining knobs carry the fork's measured
+-- 
+2.56.1
+

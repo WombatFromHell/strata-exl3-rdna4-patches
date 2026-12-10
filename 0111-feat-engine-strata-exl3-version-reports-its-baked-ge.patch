@@ -1,0 +1,33 @@
+From ef739910f24031c118a0dc6c8871a9132611ba6c Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:45:25 -0700
+Subject: [PATCH 111/118] feat(engine): strata-exl3 --version reports its baked
+ geometry
+
+S2: the version line appends 'geometry qwen4_moe' (STRATA_QWEN4_35B) or
+'geometry qwen4exp', so the frontend can probe a build against a model dir before
+start. Green: both in-tree builds print their line inside the devshell.
+---
+ engine/src/exl3/run/main.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 9ed2b857c..60694ceb3 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -53,7 +53,11 @@ int main(int argc, char** argv) {
+             return 0;
+         }
+         if (arg == "--version") {
+-            std::fputs("strata-exl3 (EXL3-for-Qwen port, slice 2.1b: options)\n", stdout);
++#ifdef STRATA_QWEN4_35B
++            std::fputs("strata-exl3 (EXL3-for-Qwen port, geometry qwen4_moe)\n", stdout);
++#else
++            std::fputs("strata-exl3 (EXL3-for-Qwen port, geometry qwen4exp)\n", stdout);
++#endif
+             return 0;
+         }
+     }
+-- 
+2.56.1
+

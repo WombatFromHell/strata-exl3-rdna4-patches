@@ -1,0 +1,349 @@
+From 61a252e98f3d70549b1a330bb773661cbac7f754 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:59:37 -0700
+Subject: [PATCH 012/118] exl3: turboderp goals G1+G2 - native trellis
+ embedding load, mtp-rt auto-adoption
+
+G1: exl3_pack.cpp Impl extension block synthesizes the BF16 embed_tokens.weight from the
+turboderp export's .trellis+.signs tensors (exllamav3 v1.7.0 ngram_codec.py token-embedding
+branch: 8x256 groups of tail-biting mul1 rings, K=6, group = signs[g]*hadamard(ring*scale)).
+Reuses the engine's own exl3_ngram_decode_row + exl3_codebook_lut(Mul1). Additive gate: fires only
+when .weight is absent - every other model takes the byte-identical path. Decode math verified by
+the numpy oracle (tools/exl3/embed_trellis_to_weight.py, committed): per-row cosine min 0.9998 /
+mean 0.9999 against the plain-BF16 4.5bpw export of the same model.
+
+G2: main.cpp adopts <exl3_dir>/mtp-rt when --mtp is absent ('point at a model dir, engine figures
+it out'); the engine has no tokenizer by design (fork generate.cpp L10) - that detection is
+launcher-side and rides with the run_exl3.py port slice.
+
+Runtime gate (direct load of the turboderp dir) pending VRAM availability.
+---
+ engine/src/artifact/exl3_pack.cpp     |  70 ++++++++++
+ engine/src/exl3/run/main.cpp          |  13 ++
+ tools/exl3/embed_trellis_to_weight.py | 194 ++++++++++++++++++++++++++
+ 3 files changed, 277 insertions(+)
+ create mode 100644 tools/exl3/embed_trellis_to_weight.py
+
+diff --git a/engine/src/artifact/exl3_pack.cpp b/engine/src/artifact/exl3_pack.cpp
+index b6248c74c..4e02b2b0e 100644
+--- a/engine/src/artifact/exl3_pack.cpp
++++ b/engine/src/artifact/exl3_pack.cpp
+@@ -215,7 +215,76 @@ struct Exl3Pack::Impl {
+         if (it == weight_map.end()) return nullptr;
+         return shard(it->second).find(name);
+     }
++    // ---- WIP extension block (additive): turboderp trellis token embeddings -----------------------
++    // Some EXL3 exports (Qwen4-35B-A3B-EXL3-3.65bpw-turboderp) quantize the token embedding table
++    // itself: `embed_tokens.trellis` [vocab, row_words] I16 + `embed_tokens.signs` [groups, 256] F16,
++    // and no plain `.weight`. Format = exllamav3 v1.7.0 modules/quant/exl3_lib/ngram_codec.py,
++    // token-embedding branch: each row splits into GROUP_DIM=256-wide groups, one tail-biting mul1
++    // ring each - the same packing the PLE path decodes with exl3_ngram_decode_row - and a group is
++    // signs[g] * hadamard(ring values) (orthonormal butterfly, 256**-0.5). Verified against the
++    // plain-BF16 4.5bpw export of the same model: per-row cosine >= 0.9998 (numpy oracle:
++    // tools/exl3/embed_trellis_to_weight.py --check). Fires only when `.weight` is absent and both
++    // trellis tensors are present; every other model takes the byte-identical path it always did.
++    std::map<std::string, std::vector<uint16_t>> synth_bf16_;   // decoded BF16 bit patterns
++    std::map<std::string, StTensor> synth_meta_;                // name/dtype/shape of each synthesized tensor
++
++    void synthesize_trellis_embedding() {
++        const std::string base = "model.language_model.embed_tokens";
++        if (weight_map.count(base + ".weight") || !weight_map.count(base + ".trellis") ||
++            !weight_map.count(base + ".signs")) return;
++        const StTensor* tt = nullptr;
++        const uint8_t* tp = raw_data(base + ".trellis", &tt);
++        const StTensor* ts = nullptr;
++        const uint8_t* sp = raw_data(base + ".signs", &ts);
++        if (!tp || !sp || tt->dtype != "I16" || ts->dtype != "F16" ||
++            tt->shape.size() != 2 || ts->shape.size() != 2 || ts->shape[1] != 256) return;
++        const int64_t vocab = tt->shape[0], row_words = tt->shape[1], groups = ts->shape[0];
++        if (groups <= 0 || row_words % groups != 0) return;
++        const int64_t ring_words = row_words / groups;              // 1 + 256*K/16
++        const int K = (int)((ring_words - 1) * 16 / 256);
++        if (K <= 0 || ring_words != 1 + 256 * K / 16) return;
++
++        std::vector<uint16_t> lut(1u << 16);
++        strata::kernels::cpu::exl3_codebook_lut(strata::kernels::cpu::Exl3Codebook::Mul1, lut.data());
++        const uint16_t* signs_bits = (const uint16_t*) sp;
++        std::vector<float> sg(256);
++        for (int64_t g = 0; g < groups; ++g)
++            for (int i = 0; i < 256; ++i) sg[i] = f16_to_f32(signs_bits[g * 256 + i]);
++
++        std::vector<float> out((size_t) vocab * groups * 256);
++        std::vector<float> ring(256);
++        for (int64_t v = 0; v < vocab; ++v) {
++            const uint16_t* row = (const uint16_t*) tp + (size_t) v * row_words;
++            for (int64_t g = 0; g < groups; ++g) {
++                strata::kernels::cpu::exl3_ngram_decode_row(row + g * ring_words, K, lut.data(), 256,
++                                                            nullptr, ring.data());
++                // exllamav3's butterfly order, orthonormal (the numpy oracle hadamard_rotate)
++                for (int64_t h = 1; h < 256; h <<= 1)
++                    for (int64_t b0 = 0; b0 < 256; b0 += 2 * h)
++                        for (int64_t t = 0; t < h; ++t) {
++                            const float a = ring[b0 + t], bq = ring[b0 + h + t];
++                            ring[b0 + t] = a + bq; ring[b0 + h + t] = a - bq;
++                        }
++                float* dst = out.data() + ((size_t) v * groups + g) * 256;
++                for (int i = 0; i < 256; ++i) dst[i] = ring[i] * (sg[i] * 0.0625f);   // 256**-0.5
++            }
++        }
++        std::vector<uint16_t>& bits = synth_bf16_[base + ".weight"];
++        bits.resize(out.size());
++        for (size_t i = 0; i < out.size(); ++i) bits[i] = f32_to_bf16(out[i]);
++        StTensor& meta = synth_meta_[base + ".weight"];
++        meta.name = base + ".weight";
++        meta.dtype = "BF16";
++        meta.shape = {vocab, groups * 256};
++    }
++
+     const uint8_t* raw_data(const std::string& name, const StTensor** shape_out) {
++        auto syn = synth_bf16_.find(name);
++        if (syn != synth_bf16_.end()) {           // WIP extension: a decoded trellis embedding
++            const StTensor& meta = synth_meta_.at(name);
++            if (shape_out) *shape_out = &meta;
++            return (const uint8_t*) syn->second.data();
++        }
+         auto it = weight_map.find(name);
+         if (it == weight_map.end()) return nullptr;
+         const SafetensorsFile& sf = shard(it->second);
+@@ -595,6 +664,7 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
+     (void) stream;
+     Impl& im = *impl_;
+     try {
++        im.synthesize_trellis_embedding();   // WIP extension: turboderp trellis embedding -> BF16 side tensor
+         // WIP port wiring seam (the one deviation from the fork-identical copy): upstream's ModelGeometry
+         // member defaults are Flash-Next's 2560/48; this build compiles for kCompiledGeometry of the shape
+         // selected at configure time (-DSTRATA_GEOMETRY=q4_lite -> Qwen4-35B-A3B's G1 2048/40, which is what
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 81ea96855..fe9660072 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdio>
+ #include <string>
+ #include <chrono>
++#include <filesystem>
+ #include "options.hpp"
+ #include "loader.hpp"
+ #include "strata/artifact/exl3_pack.hpp"
+@@ -52,6 +53,18 @@ int main(int argc, char** argv) {
+     }
+     for (const auto& d : strata::core::apply_exl3_defaults()) std::fprintf(stderr, "strata-exl3: %s\n", d.c_str());
+ 
++    // "Point at a model dir and the engine figures it out": adopt <exl3_dir>/mtp-rt when --mtp is
++    // absent (the launcher side - run_exl3.py, ported in a later slice - does the same for its own
++    // args).  Nothing else to discover: the engine has no tokenizer by design (fork generate.cpp L10,
++    // it consumes token ids), and the pack's other inputs all live inside --exl3 DIR already.
++    if (o.mtp.empty()) {
++        const std::string auto_mtp = o.exl3_dir + "/mtp-rt";
++        if (std::filesystem::is_directory(auto_mtp)) {
++            o.mtp = auto_mtp;
++            std::fprintf(stderr, "strata-exl3: --mtp not given; adopting %s\n", auto_mtp.c_str());
++        }
++    }
++
+     // Slice 2.1c: the weights load is real now; only the generation loop (2.1d) is still pending.
+     strata::exl3::LoadedModel model;
+     const auto load_t0 = std::chrono::steady_clock::now();
+diff --git a/tools/exl3/embed_trellis_to_weight.py b/tools/exl3/embed_trellis_to_weight.py
+new file mode 100644
+index 000000000..a59258958
+--- /dev/null
++++ b/tools/exl3/embed_trellis_to_weight.py
+@@ -0,0 +1,194 @@
++#!/usr/bin/env python3
++"""tools/exl3/embed_trellis_to_weight.py - turboderp trellis token embedding -> plain BF16 .weight.
++
++    python tools/exl3/embed_trellis_to_weight.py --model-dir D [--out D.engine] [--check] [--force]
++
++Some EXL3 exports (Qwen4-35B-A3B-EXL3-3.65bpw-turboderp) quantize the token embedding table
++itself: `embed_tokens.trellis` [vocab, row_words] int16 + `embed_tokens.signs` [groups, 256] fp16
++instead of a plain `.weight`. Format = exllamav3 v1.7.0 modules/quant/exl3_lib/ngram_codec.py,
++token-embedding branch (ring packing identical to tools/exl3/ngram.py): each row splits into
++GROUP_DIM=256-wide groups, one tail-biting mul1 ring each - word 0 is the fp16 scale's bit
++pattern, the remaining words are the dim*K-bit stream, bits [i*K,(i+1)*K) the low K bits of
++position i's 16-bit state. Decoding a group:
++
++    group = signs[g] * hadamard(codebook[states] * scale)      (hadamard orthonormal, n**-0.5)
++
++K comes from the row width: K = (row_words // groups - 1) // 16. The tool writes an ADAPTED
++model dir: a symlink to every original entry, plus a sidecar safetensors holding the decoded
++BF16 `model.language_model.embed_tokens.weight` and a patched index.json. The engine then loads
++it with zero code changes - the fork's role table (exl3_pack.cpp token_embd.weight) wants exactly
++that tensor in BF16. --check decodes sample rows and cross-checks them against a plain-BF16
++checkpoint (--compare-dir) by per-row cosine; same model family, so the cosines should be high.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import struct
++import sys
++from pathlib import Path
++
++import numpy as np
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # tools/ on the path
++from exl3.ngram import mul1_codebook, ring_dim  # noqa: E402
++
++GROUP_DIM = 256
++EMBED_KEY = "model.language_model.embed_tokens"
++
++
++def hadamard_rotate(x: np.ndarray) -> np.ndarray:
++    """Orthonormal Walsh-Hadamard over the last dim, in exllamav3's butterfly order (n**-0.5)."""
++    shape = x.shape
++    n = shape[-1]
++    h = 1
++    while h < n:
++        x = x.reshape(*shape[:-1], n // (2 * h), 2, h)
++        a, b = x[..., 0, :], x[..., 1, :]
++        x = np.stack((a + b, a - b), axis=-2)
++        h *= 2
++    return x.reshape(shape) * (n ** -0.5)
++
++
++def decode_packed(packed: np.ndarray, K: int, cb: np.ndarray) -> np.ndarray:
++    """(N, words) int16 rings -> (N, dim) float32, no signs/bias (the caller applies them)."""
++    n_rows, w = packed.shape
++    words = w - 1
++    dim = ring_dim(w, K)
++    scales = np.ascontiguousarray(packed[:, 0]).view(np.float16).astype(np.float32)
++    stream = np.ascontiguousarray(packed[:, 1:]).view(np.uint16).astype(np.int64)
++    bit = np.arange(dim, dtype=np.int64) * K
++    window = stream[:, bit >> 4] | (stream[:, ((bit >> 4) + 1) % words] << 16)
++    symbols = (window >> (bit & 15)) & ((1 << K) - 1)
++    states = np.zeros_like(symbols)
++    for j in range((15 + K) // K):
++        states |= np.roll(symbols, j, axis=1) << (j * K)
++    states &= 0xFFFF
++    return cb[states].astype(np.float32) * scales[:, None]
++
++
++def read_tensor(model_dir: Path, index: dict, name: str) -> np.ndarray:
++    """One tensor from the shard weight_map maps it to (pread; no whole-file reads)."""
++    fn = index[name]
++    with open(model_dir / fn, "rb") as f:
++        hlen = struct.unpack("<Q", f.read(8))[0]
++        meta = json.loads(f.read(hlen))[name]
++        size = meta["data_offsets"][1] - meta["data_offsets"][0]
++        raw = os.pread(f.fileno(), size, 8 + hlen + meta["data_offsets"][0])
++    dt = {"BF16": None, "F16": np.float16, "I16": np.int16, "I32": np.int32}[meta["dtype"]]
++    if dt is None:  # BF16 -> fp32 (the only place we consume one)
++        arr = np.frombuffer(raw, dtype="<u2")
++        return (arr.astype(np.uint32) << 16).view(np.float32).reshape(meta["shape"])
++    return np.frombuffer(raw, dtype=np.dtype(dt).newbyteorder("<")).reshape(meta["shape"])
++
++
++def decode_embedding(trellis: np.ndarray, signs: np.ndarray, K: int, cb: np.ndarray,
++                     chunk_rows: int = 2048) -> np.ndarray:
++    """[vocab, row_words] + [groups, GROUP_DIM] -> [vocab, groups*GROUP_DIM] float32."""
++    vocab, row_words = trellis.shape
++    groups = signs.shape[0]
++    assert row_words == groups * (1 + GROUP_DIM * K // 16), "row width does not match the group layout"
++    out = np.empty((vocab, groups * GROUP_DIM), dtype=np.float32)
++    for c0 in range(0, vocab, chunk_rows):
++        rows = trellis[c0:c0 + chunk_rows]
++        rings = rows.reshape(-1, row_words // groups)   # one 97-word ring per 256-wide group
++        decoded = decode_packed(rings, K, cb).reshape(rows.shape[0], groups, GROUP_DIM)
++        out[c0:c0 + rows.shape[0]] = (hadamard_rotate(decoded) * signs[None, :, :]).reshape(rows.shape[0], -1)
++    return out
++
++
++def to_bf16_bytes(x: np.ndarray) -> bytes:
++    """fp32 -> BF16 truncation as raw little-endian uint16 bytes."""
++    return (x.reshape(-1).view(np.uint32) >> 16).astype("<u2").tobytes()
++
++
++def write_safetensors(path: Path, name: str, bf16: np.ndarray) -> None:
++    data = to_bf16_bytes(bf16)
++    header = json.dumps({name: {"dtype": "BF16", "shape": list(bf16.shape),
++                                "data_offsets": [0, len(data)]},
++                         "__metadata__": {"format": "pt"}}).encode()
++    with open(path, "wb") as f:
++        f.write(struct.pack("<Q", len(header)))
++        f.write(header)
++        f.write(data)
++
++SIDECAR = "embed_tokens.weight.safetensors"
++
++
++def build_adapter(model_dir: Path, out: Path, force: bool) -> np.ndarray:
++    """Symlink every original entry into out/, decode the table into a BF16 sidecar + patched index."""
++    if out.exists():
++        if not force:
++            raise SystemExit(f"{out} exists - pass --force to rebuild it")
++        import shutil
++        shutil.rmtree(out)          # symlink forest: rmtree never follows the links
++    out.mkdir(parents=True)
++
++    index_full = json.loads((model_dir / "model.safetensors.index.json").read_text())
++    index = index_full["weight_map"]
++    trellis_name, signs_name = f"{EMBED_KEY}.trellis", f"{EMBED_KEY}.signs"
++    if trellis_name not in index:
++        raise SystemExit(f"{model_dir}: no {trellis_name} - a plain .weight export needs no adaptation")
++
++    trellis = read_tensor(model_dir, index, trellis_name)
++    signs = read_tensor(model_dir, index, signs_name)
++    vocab, row_words = trellis.shape
++    groups = signs.shape[0]
++    K = (row_words // groups - 1) // 16
++    print(f"decoding {vocab} rows x {groups} groups of {GROUP_DIM} (K={K}) ...", flush=True)
++    emb = decode_embedding(trellis, signs, K, mul1_codebook())
++
++    write_safetensors(out / SIDECAR, f"{EMBED_KEY}.weight", emb.astype(np.float32))
++    patched = dict(index_full)
++    patched["weight_map"] = {k: v for k, v in index.items() if not k.startswith(EMBED_KEY + ".")}
++    patched["weight_map"][f"{EMBED_KEY}.weight"] = SIDECAR
++    (out / "model.safetensors.index.json").write_text(json.dumps(patched))
++
++    for entry in sorted(model_dir.iterdir()):
++        if entry.name in ("model.safetensors.index.json",):
++            continue                # the patched one is already there
++        link = out / entry.name
++        if not link.exists():
++            os.symlink(entry.resolve(), link)
++    print(f"adapter dir ready: {out} ({SIDECAR} holds the decoded table)", flush=True)
++    return emb
++
++
++def cosine_check(emb: np.ndarray, compare_dir: Path, rows: int = 256, seed: int = 7) -> None:
++    """Per-row cosine of decoded rows against a plain-BF16 checkpoint of the same model family."""
++    index = json.loads((compare_dir / "model.safetensors.index.json").read_text())["weight_map"]
++    ref = read_tensor(compare_dir, index, f"{EMBED_KEY}.weight")
++    rng = np.random.default_rng(seed)
++    sample = np.concatenate([np.arange(8), rng.choice(emb.shape[0], rows - 8, replace=False)])
++    a = emb[sample].astype(np.float32)
++    b = ref[sample].astype(np.float32)
++    cos = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1) + 1e-12)
++    print(f"cosine vs {compare_dir.name}: min {cos.min():.4f}  mean {cos.mean():.4f}  "
++          f"(sampled {len(sample)} rows; same family, different quant -> expect high)")
++    if cos.min() < 0.5:
++        raise SystemExit("cosine too low - the decode does not match the reference checkpoint")
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("--model-dir", required=True)
++    ap.add_argument("--out", default=None, help="adapted dir (default: <model-dir>.engine)")
++    ap.add_argument("--compare-dir", default=None, help="plain-BF16 checkpoint for the cosine oracle")
++    ap.add_argument("--check", action="store_true", help="run cosine_check after building (needs --compare-dir)")
++    ap.add_argument("--force", action="store_true")
++    args = ap.parse_args()
++    model_dir = Path(args.model_dir)
++    out = Path(args.out) if args.out else model_dir.parent / (model_dir.name + ".engine")
++    emb = build_adapter(model_dir, out, args.force)
++    norms = np.linalg.norm(emb[:4096], axis=1)
++    print(f"decoded table: row-norm mean {norms.mean():.3f} std {norms.std():.3f}")
++    if args.check:
++        if not args.compare_dir:
++            raise SystemExit("--check needs --compare-dir")
++        cosine_check(emb, Path(args.compare_dir))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.56.1
+

@@ -1,0 +1,131 @@
+From 8b7d6a5e70f0245303b6228d1410d99a3b978d01 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:22:35 -0700
+Subject: [PATCH 021/118] exl3: slice 2.1d-3 - expert stream + CPU-tier wiring
+ in run/main (gate green on hardware)
+
+---
+ engine/src/exl3/run/main.cpp | 100 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index fe9660072..15ee18ca5 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -10,6 +10,12 @@
+ #include "loader.hpp"
+ #include "strata/artifact/exl3_pack.hpp"
+ #include "strata/core/exl3_flags.hpp"
++#include "drive.hpp"
++#include "strata/artifact/exl3_model.hpp"
++#include <algorithm>
++#include <cstdlib>
++#include <memory>
++#include <fstream>
+ 
+ namespace {
+ 
+@@ -76,6 +82,98 @@ int main(int argc, char** argv) {
+     std::fprintf(stderr, "strata-exl3: EXL3 %s: %zu roles, %.1f MiB linears, %.1f MiB staged, in %.1f s\n",
+                  o.exl3_dir.c_str(), model.wt.all().size(), (double) model.pack->exl3_bytes() / (1 << 20),
+                  (double) model.pack->arena_bytes() / (1 << 20), secs);
+-    std::fputs("strata-exl3: weights loaded; the generation loop lands in slice 2.1d\n", stderr);
++    // ---- Slice 2.1d-3: the EXL3 expert stream + the optional CPU tier (fork generate.cpp
++    // L7355/L7436 regions, single-GPU token path).  Peer tiers, resident backing and layer-split
++    // stages are Phase 3; the run loop that CONSUMES these lands in 2.1d-4.
++    const strata::core::ModelGeometry& g = strata::core::kCompiledGeometry;
++
++    // --expert-cache: given -> that many slots per layer; unset or "auto" -> -1, the stream's own
++    // VRAM sizing (fork generate.cpp L3271).
++    const int exl3_slots = o.expert_cache_given ? o.expert_cache : -1;
++
++    // --expert-ram-cache (fork L7322): off by default and measured that way; auto = a quarter of
++    // what the host reports free, capped at 4 GiB, nothing under 8 GiB free.
++    size_t exl3_ram = 0;
++    {
++        int mib = o.expert_ram_cache_given ? o.expert_ram_cache_mib : 0;
++        if (mib < 0) {
++            // The engine's cgroup/ZFS-aware host_available_memory lives in strata_engine, which this
++            // standalone runner does not link; /proc/meminfo's MemAvailable is the number it reads
++            // first.  Unreadable -> 0 (tier off), same as the helper's false.
++            std::ifstream mi("/proc/meminfo");
++            std::string line;
++            unsigned long long avail_kib = 0;
++            while (std::getline(mi, line))
++                if (line.rfind("MemAvailable:", 0) == 0) { std::sscanf(line.c_str() + 13, "%llu", &avail_kib); break; }
++            const uint64_t avail_b = avail_kib * 1024ull;
++            mib = avail_kib ? (int) std::min<uint64_t>(avail_b / 4 / (1ull << 20), 4096) : 0;
++            if (avail_b && avail_b < (uint64_t) 8 << 30) mib = 0;
++        }
++        exl3_ram = (size_t) std::max(0, mib) << 20;
++    }
++
++    // shortcut: the fork's reserve_for() also holds session-state, MTP-head and prefill bytes; this
++    // runner has none of those yet - extend when 2.1d-4's run loop allocates them.
++    const size_t reserve = ((size_t) std::max<int64_t>(512, o.vram_reserve_mib)) << 20;
++
++    auto exl3_stream = std::make_unique<strata::kernels::Exl3ExpertStream>(
++        o.exl3_dir, (int) g.n_embd, (int) g.n_layers, exl3_slots, nullptr, exl3_ram, reserve,
++        0, (int) g.n_layers, (int) std::max<int64_t>(0, o.prefill_chunk));
++
++    Exl3Drive drive;
++    drive.stream = exl3_stream.get();
++    drive.layers.assign((size_t) g.n_layers, exl3_stream.get());
++    std::fprintf(stderr, "strata-exl3: EXL3 expert stream ready (%d slots/layer, %.2f GiB device; "
++                         "%d host slots/layer, %.2f GiB RAM)\n",
++                 exl3_stream->slots_per_layer(), (double) exl3_stream->bytes() / (double) (1ull << 30),
++                 exl3_stream->ram_slots_per_layer(), (double) exl3_stream->ram_bytes() / (double) (1ull << 30));
++
++    // ---- The CPU expert tier (opt-in STRATA_EXL3_CPU_TIER=1, fork L7436 region): with the VRAM
++    // cache full a miss is COMPUTED on the CPU instead of evicting.  Registration walks every
++    // layer's experts once; nothing is read yet.  Skipped when the GPU holds 100% of routed
++    // experts - the tier would never receive a miss.
++    std::unique_ptr<strata::kernels::cpu::Exl3CpuMoe> exl3_cpu;
++    if (exl3_stream->slots_per_layer() < (int) g.n_expert) {
++        if (const char* ct = std::getenv("STRATA_EXL3_CPU_TIER"); ct && ct[0] && ct[0] != '0') {
++            if (strata::kernels::cpu::Exl3CpuMoe::supported()) {
++                exl3_cpu = std::make_unique<strata::kernels::cpu::Exl3CpuMoe>();
++                strata::Exl3Model cpu_model(o.exl3_dir);
++                std::vector<strata::kernels::cpu::Exl3CpuMatrix> gs, us, ds;
++                for (int64_t l = 0; l < g.n_layers; ++l) {
++                    gs.resize((size_t) g.n_expert);
++                    us.resize((size_t) g.n_expert);
++                    ds.resize((size_t) g.n_expert);
++                    for (int64_t e = 0; e < g.n_expert; ++e) {
++                        const std::string base = "model.language_model.layers." + std::to_string(l) +
++                                                 ".mlp.experts." + std::to_string(e);
++                        auto fill = [](const strata::Exl3Linear& L, strata::kernels::cpu::Exl3CpuMatrix& M) {
++                            M.trellis = L.trellis; M.suh = L.suh; M.svh = L.svh;
++                            M.k = L.in(); M.n = L.out(); M.bits = L.bits; M.hb = L.frac != 0;
++                            // The physical layout tag MUST travel with the pointers (fork comment):
++                            // add_layer() refuses a Band8 matrix on a CPU without the band kernels.
++                            M.layout = L.layout == strata::Exl3TrellisLayout::Band8
++                                           ? strata::kernels::cpu::Exl3CpuTrellisLayout::Band8
++                                           : strata::kernels::cpu::Exl3CpuTrellisLayout::Native;
++                        };
++                        fill(cpu_model.linear(base + ".gate_proj"), gs[(size_t) e]);
++                        fill(cpu_model.linear(base + ".up_proj"), us[(size_t) e]);
++                        fill(cpu_model.linear(base + ".down_proj"), ds[(size_t) e]);
++                    }
++                    exl3_cpu->add_layer((int) l, gs.data(), us.data(), ds.data(), (int) g.n_expert);
++                }
++                drive.cpu = exl3_cpu.get();
++                drive.cpu_buf_init(8 * 64);   // worst verify window; no callback allocations
++                if (const char* hybrid = std::getenv("STRATA_EXL3_CPU_HYBRID"))
++                    drive.cpu_hybrid_groups = std::max(0, std::min(8, std::atoi(hybrid)));
++                if (const char* min_misses = std::getenv("STRATA_EXL3_CPU_HYBRID_MIN_MISSES"))
++                    drive.cpu_hybrid_min_misses = std::max(0, std::atoi(min_misses));
++            } else {
++                std::fprintf(stderr, "strata-exl3: STRATA_EXL3_CPU_TIER set but this CPU lacks the VNNI/AVX2 "
++                                     "trellis kernels; the tier stays off\n");
++            }
++        }
++    }
++
++    std::fputs("strata-exl3: expert stream ready; the generation loop lands in slice 2.1d-4\n", stderr);
+     return 1;
+ }
+\ No newline at end of file
+-- 
+2.56.1
+

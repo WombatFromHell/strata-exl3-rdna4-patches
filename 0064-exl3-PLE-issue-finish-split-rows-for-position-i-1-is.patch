@@ -1,0 +1,74 @@
+From eb2917fee911881db77753c3b2b41febdb6d41a9 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:34:33 -0700
+Subject: [PATCH 064/118] exl3: PLE issue/finish split - rows for position i+1
+ issued at iteration tail (after prev/tok advance), finished at next top
+ before layers; primed before the loop. Value-neutral by construction (same
+ rows/hash); the fork's PrefetchVirtualMemory A/B is Windows-only, so on Linux
+ the win must come from Direct-mode async reads - measurement matrix queued
+
+---
+ .pi/port/ple-perf-matrix.sh  | 112 +++++++++++++++++++++++++++++++++++
+ engine/src/exl3/run/main.cpp |  31 ++++++++--
+ 2 files changed, 137 insertions(+), 6 deletions(-)
+ create mode 100755 .pi/port/ple-perf-matrix.sh
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 726d9dda5..807f78932 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -421,6 +421,16 @@ int main(int argc, char** argv) {
+ 
+     std::vector<int64_t> produced;
+     int64_t tok = o.tokens[0];
++
++    // PLE prefetch: issue position 0's rows now so the table reads overlap everything between here and
++    // the first finish.  From then on each iteration issues the NEXT position's rows at its tail.
++    if (ss.ple.ready()) {
++        ss.ple_token = (int32_t) tok;
++        if (!strata::core::ple_issue_token(ss.ple, err)) {
++            std::fprintf(stderr, "strata-exl3: ple_issue_token: %s\n", err.c_str());
++            return 1;
++        }
++    }
+     const Clock::time_point t_start = Clock::now();
+     double ttft_ms = 0;
+ 
+@@ -444,12 +454,11 @@ int main(int argc, char** argv) {
+             return 2;
+         }
+         if (!put_input(tok, pos)) return 1;
+-        // PLE: the token window advances once per position, OUTSIDE any capture (the n-gram hash and the
+-        // table gather are host work); staging on main_cs orders the emb_dev upload before this
+-        // position's layers, which run on the same stream.
+-        ss.ple_token = (int32_t) tok;
+-        if (ss.ple.ready() && !strata::core::ple_stage_token(ss.ple, main_cs, err)) {
+-            std::fprintf(stderr, "strata-exl3: ple_stage_token: %s\n", err.c_str());
++        // PLE: this position's rows were issued at the previous iteration's tail (or before the loop);
++        // finish waits for them and queues the upload on main_cs, ordered before this position's
++        // layers.  The issue/finish split is what lets the reads overlap host work.
++        if (ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, main_cs, err)) {
++            std::fprintf(stderr, "strata-exl3: ple_finish_token: %s\n", err.c_str());
+             return 1;
+         }
+         drive.cur_layer = 0;   // the pool callback increments per layer; it MUST restart at 0 every token
+@@ -527,6 +536,16 @@ int main(int argc, char** argv) {
+         ss.ple_prev[0] = ss.ple_prev[1];   // OLDEST FIRST; -1 entries are the sequence boundary ngram_rows treats as EOS
+         ss.ple_prev[1] = (int32_t) tok;
+         tok = (pos + 1 < n_prompt) ? o.tokens[(size_t) (pos + 1)] : next;
++
++        // PLE prefetch: issue the next position's rows here; the next iteration's finish waits for them.
++        // The max-new/EOS breaks happen above, so a position that never runs is never issued.
++        if (ss.ple.ready()) {
++            ss.ple_token = (int32_t) tok;
++            if (!strata::core::ple_issue_token(ss.ple, err)) {
++                std::fprintf(stderr, "strata-exl3: ple_issue_token: %s\n", err.c_str());
++                return 1;
++            }
++        }
+     }
+ 
+     const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+-- 
+2.56.1
+

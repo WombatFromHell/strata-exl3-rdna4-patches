@@ -1,0 +1,87 @@
+From 6710cb96803e26c481c94fc54abef9942480ebb6 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:26:22 -0700
+Subject: [PATCH 087/118] exl3: a call glued to </think> ends the thinking even
+ inside an open quote span
+
+Qwen4 writes </think><tool_call> tight. When the deliberation ended inside a
+span it left open (check the marker `), the port's _quoted_think_end read the
+tag as a quotation of itself: the call was dumped as reasoning text and no
+tool_call event fired (live-proved in this session's own turns). The fork's
+00a620eed carried the structural rule - a call opener glued to the tag is the
+real end - but the port replaced it with shape patches (#5605/#6218) and lost
+it.
+
+Two rules in _quoted_think_end: (1) the tag's end has arrived and no call
+opener is starting in what follows -> real end regardless of quote context
+(streaming widths 1/7, where 'after' holds a partial '<tool...'); (2) the
+fork's after.startswith(CALL_START) -> real end (width 100_000).
+
+Red: test_reasoning_tools.py - fork's sep-loop replay + new
+test_a_call_glued_to_the_tag_ends_the_thinking, 9 subtest failures before.
+Green: 24 passed / 94 subtests; test_tool_corpus green; live serve on the
+fixed parser with no tool-call regressions observed by the user.
+---
+ terminal/serve/frontend.py             | 10 ++++++++++
+ terminal/serve/test_reasoning_tools.py | 22 +++++++++++++++++++---
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index dbfd192cd..906345471 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -2208,6 +2208,16 @@ class OutputParser:
+         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
+         # start of a line opens one, as in `returns "</think>`.
+         # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
++        if after and not after.startswith(CALL_START) and CALL_START.startswith(after):
++            # the tag's end has arrived and no call opener is starting in what followed: a real end, whatever
++            # quote context precedes it.  `after` empty here means the next character has not arrived yet (None).
++            return False
++        if after.startswith(CALL_START):
++            # Qwen4 writes `</think><tool_call>` tight with no line break around it: whatever quote context the reasoning
++            # ended in - even a span it left open (`check the marker `) - a call glued to the tag is the real end,
++            # not a quote of it (the fork's call_start lookahead; without it the call is read as reasoning and
++            # dumped as text).
++            return False
+         if not after:
+             return None
+         if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
+diff --git a/terminal/serve/test_reasoning_tools.py b/terminal/serve/test_reasoning_tools.py
+index bef315546..520fd7938 100644
+--- a/terminal/serve/test_reasoning_tools.py
++++ b/terminal/serve/test_reasoning_tools.py
+@@ -139,11 +139,27 @@ class QuotedThinkEnd(unittest.TestCase):
+ 
+     def test_the_end_after_a_quote_still_ends_the_thinking(self):
+         for thought in ('she said "yes"', "it is `x`", "it is 'x'"):
+-            for width in (1, 100_000):
++            for sep in ("\n\n", ""):   # Qwen3.8 writes \n\n after </think>; Qwen4 writes tight </think>answer or </think><tool_call>
++                for width in (1, 7, 100_000):
++                    with self.subTest(thought=thought, sep=repr(sep), width=width):
++                        evs = run(thought + "</think>" + sep + "answer", width)
++                        self.assertEqual(joined(evs, "reasoning"), thought)
++                        self.assertEqual(joined(evs, "content"), "answer")
++                        evs_tc = run(thought + "</think>" + sep + CALL, width)
++                        self.assertEqual(joined(evs_tc, "reasoning"), thought)
++                        self.assertEqual(len([e for e in evs_tc if e.kind == "tool_call"]), 1)
++
++    def test_a_call_glued_to_the_tag_ends_the_thinking(self):
++        """Qwen4 writes `</think><tool_call>` tight, and its reasoning may end inside a span it left open
++        (`check the marker `): whatever quote context precedes the tag, a call glued to it is the real
++        end, not a quote of the tag (the fork's call_start lookahead; without it the call is read as
++        reasoning and dumped as text)."""
++        for thought in ("check the marker `", 'the reply format "', "it ends on '"):
++            for width in (1, 7, 100_000):
+                 with self.subTest(thought=thought, width=width):
+-                    evs = run(thought + "</think>\n\nanswer", width)
++                    evs = run(thought + "</think>" + CALL, width)
+                     self.assertEqual(joined(evs, "reasoning"), thought)
+-                    self.assertEqual(joined(evs, "content"), "answer")
++                    self.assertEqual(len([e for e in evs if e.kind == "tool_call"]), 1)
+ 
+     def test_a_quote_that_closes_a_sentence_does_not_quote_the_tag(self):
+         """The thinking ends on a closing quote and the answer follows on the same line, with no line break."""
+-- 
+2.56.1
+

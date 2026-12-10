@@ -1,0 +1,59 @@
+From 77d4d9ef9dd1ef17a83b8e9f67443aab0841b275 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:11:14 -0700
+Subject: [PATCH 075/118] exl3: native GGUF route slice 1c - missing support
+ files name their generator. With --native given (the route's intent signal):
+ a nonexistent --native path prints a note naming qwen4_split_gguf.py (trunk
+ view for merged-tensor exports) and iq_pack.py (the pack); a pack missing
+ index.txt prints the exact `python terminal/tools/iq_pack.py --gguf <native>
+ --out <pack> --compat-bf16` line instead of the bare 'cannot open
+ .../index.txt' from WeightTable far below. Only index.txt is checked - every
+ pack type has one, so --native on a canonical pack is untouched; a missing
+ native_experts.txt keeps the layout loader's own message. Routes without
+ --native: unchanged. Verified empirically at startup (missing file / empty
+ pack dir / forgotten --pack)
+
+---
+ .pi/PLAN.md                     | 14 ++++++++++++++
+ engine/src/program/generate.cpp | 18 ++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index cd43e428a..dc3691434 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -5664,6 +5664,11 @@ int main(int argc, char** argv) {
+             }
+         } catch (const std::exception& e) {
+             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
++            // Zero-friction native GGUF route (PLAN slice 1c): name the two generators when the path itself is gone
++            if (!std::filesystem::exists(o.native_preset))
++                std::fprintf(stderr, "strata generate: note: for a merged-tensor export (attn_qkv_gate / ssm_beta_alpha tensors) "
++                                     "--native takes the trunk view terminal/tools/qwen4_split_gguf.py writes from the model's shards; "
++                                     "the pack beside it is written by terminal/tools/iq_pack.py\n");
+             return 2;
+         }
+         if (o.no_ple || o.ple_gguf.empty()) {
+@@ -5978,6 +5983,19 @@ int main(int argc, char** argv) {
+     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
+     // the arena are then today's, byte for byte)
+     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
++
++    // Zero-friction native GGUF route (PLAN slice 1c): --native was given, so this run intends the IQ-pack route.
++    // A pack missing its index.txt would fail far below with a bare "cannot open .../index.txt" (and an empty pack
++    // dir is not even read as native); name the tool and the exact command here instead.  Only index.txt is checked:
++    // every pack type has one, so a --native run on a canonical pack is untouched, and a missing native_experts.txt
++    // already carries its own message from the layout loader above.
++    if (!o.native_preset.empty() && !std::filesystem::exists(o.pack + "/index.txt")) {
++        std::fprintf(stderr, "strata generate: %s/index.txt is missing from the pack.  A native (IQ) pack's files are "
++                             "written by terminal/tools/iq_pack.py from the model file --native names:\n"
++                             "  python terminal/tools/iq_pack.py --gguf %s --out %s --compat-bf16\n",
++                     o.pack.c_str(), o.native_preset.c_str(), o.pack.c_str());
++        return 1;
++    }
+     // STRATA_PRIMARY_DEVICE: switch the engine's own thread to the chosen card BEFORE any GPU
+     // context or allocation exists below (the helper preflights, the PCIe probe, the weights and the
+     // arena all follow it).  Every other device switch in the engine saves and restores the current
+-- 
+2.56.1
+

@@ -1,0 +1,61 @@
+From 8fc6c3ae898bbaa96c033a313a683a3f71b7b563 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:38:55 -0700
+Subject: [PATCH 010/118] exl3: pin the production contract line (llama-swap
+ fragment args) in options_test
+
+---
+ engine/src/exl3/run/options_test.cpp | 30 ++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/engine/src/exl3/run/options_test.cpp b/engine/src/exl3/run/options_test.cpp
+index cdd597bf1..14308d44a 100644
+--- a/engine/src/exl3/run/options_test.cpp
++++ b/engine/src/exl3/run/options_test.cpp
+@@ -114,6 +114,35 @@ void test_sampling() {
+           && temps.o.top_p > 0.89f && temps.o.top_p < 0.91f && temps.o.top_k == 40, "sampling floats/ints");
+ }
+ 
++// The production contract: the exact args array from the llama-swap fragment
++// ~/.config/strata/qwen4-35b-a3b_exl3.json (this machine's deployed qwen4-35b-a3b_exl3 entry).
++void test_production_line() {
++    const std::string dir = "/var/mnt/data0/strata/models/Qwen4-35B-A3B-EXL3-4.5bpw";
++    const Run r = parse({"--exl3", dir,
++                         "--ple-exl3", dir + "/ngram_embedding.safetensors",
++                         "--ple-io", "direct",
++                         "--expert-cache", "auto",
++                         "--prefill", "8192",
++                         "--max-context", "262144",
++                         "--kv", "q4_0",
++                         "--kv-resident", "65536",
++                         "--vram-reserve-mib", "768",
++                         "--expert-profile", "/var/mnt/data0/temp/Strata-EXL3-fork/data/expert-profile-qwen4-35b.bin",
++                         "--mtp", dir + "/mtp-rt",
++                         "--spec", "4",
++                         "--spec-min-p", "0.5"});
++    check(r.rc == 0, "production line parses: rc 0");
++    if (r.rc != 0) { std::fprintf(stderr, "  err: %s\n", r.err.c_str()); return; }
++    check(r.o.kv == "q4_0", "kv q4_0 passes through (fork validates downstream, not in parse)");
++    check(r.o.kv_resident == 65536 && r.o.kv_resident_given, "kv-resident 65536");
++    check(r.o.vram_reserve_mib == 768 && r.o.vram_reserve_given, "vram-reserve-mib 768");
++    check(r.o.expert_profile == "/var/mnt/data0/temp/Strata-EXL3-fork/data/expert-profile-qwen4-35b.bin", "expert-profile path");
++    check(r.o.mtp == dir + "/mtp-rt", "mtp runtime dir");
++    check(r.o.spec == 4, "spec 4");
++    check(r.o.spec_min_p > 0.49 && r.o.spec_min_p < 0.51, "spec-min-p 0.5");
++    check(r.o.max_context == 262144, "max-context 262144");
++}
++
+ void test_refusals() {
+     const Run pack = parse({"--exl3", "d", "--pack", "p"});
+     check(pack.rc == 2 && pack.err.find("not ported") != std::string::npos, "--pack refused with reason");
+@@ -137,6 +166,7 @@ int main() {
+     test_peer_p2p();
+     test_tokens();
+     test_sampling();
++    test_production_line();
+     test_refusals();
+     if (failures == 0) { std::fputs("exl3_options_test: all checks passed\n", stdout); return 0; }
+     std::fprintf(stderr, "exl3_options_test: %d failure(s)\n", failures);
+-- 
+2.56.1
+

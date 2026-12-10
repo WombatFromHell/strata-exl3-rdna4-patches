@@ -1,0 +1,54 @@
+From 8080a24118e479f5bfea85474861e47d5b879847 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:52:43 -0700
+Subject: [PATCH 031/118] exl3: doorbell_init before capture + free at exit
+ (fork generate.cpp L4330 pattern); de-double error prefixes
+
+---
+ engine/src/exl3/run/main.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index a1ad7dc44..2b158574a 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -204,6 +204,10 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+     strata::core::Doorbell db;
++    if (strata::core::doorbell_init(g, K, db) == 0) {
++        std::fprintf(stderr, "strata-exl3: the doorbell init failed\n");
++        return 1;
++    }
+     ss.db = &db;
+ 
+     cudaStream_t main_stream = nullptr;
+@@ -233,7 +237,7 @@ int main(int argc, char** argv) {
+ 
+     strata::core::SessionGraphs gr;
+     if (!strata::core::session_capture(model.wt, g, ss, d_parts, gr, err)) {
+-        std::fprintf(stderr, "strata-exl3: session_capture: %s\n", err.c_str());
++        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+         return 1;
+     }
+     strata::core::TokenGraph tgraph;
+@@ -243,7 +247,7 @@ int main(int argc, char** argv) {
+     } tgraph_free{&tgraph};
+     if (!strata::core::session_capture_token(model.wt, g, ss, d_parts, loop_scratch.y_miss,
+                                              loop_scratch.parts_bytes, tgraph, err, nullptr)) {
+-        std::fprintf(stderr, "strata-exl3: session_capture_token: %s\n", err.c_str());
++        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+         return 1;
+     }
+     std::fprintf(stderr, "strata-exl3: token graph captured (%lld layers, one launch per token)\n",
+@@ -397,5 +401,6 @@ int main(int argc, char** argv) {
+                  "strata-exl3: generated %zu tokens (prompt %lld) in %.0f ms; ttft %.0f ms; %.1f tok/s end-to-end\n",
+                  produced.size(), (long long) n_prompt, total_ms, ttft_ms,
+                  total_ms > 0 ? 1000.0 * (double) produced.size() / total_ms : 0.0);
++    strata::core::doorbell_free(db);
+     return 0;
+ }
+\ No newline at end of file
+-- 
+2.56.1
+

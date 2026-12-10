@@ -1,0 +1,1068 @@
+From 28170f0550db69138e302a5d7f10e78445a2103c Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:41:52 -0700
+Subject: [PATCH 011/118] exl3: port the MTP-rt + tokenizer export tools from
+ the fork; turboderp index fallback
+
+tools/exl3/mtp_exl3_to_rt.py (fork copy) + one documented adaptation: turboderp exports keep the
+MTP tensors in a sibling mtp*.safetensors while index.json maps every mtp.* key at the trunk
+shards - keys the indexed header lacks now resolve from the sibling file. On a truthful index the
+stray scan stays empty and behavior is unchanged. tools/exl3/tokenizer_to_pack.py + tools/
+strata_tokenizer.py are verbatim fork copies (the import resolves via HERE.parent).
+
+Ran both against /var/mnt/data0/strata/models/Qwen4-35B-A3B-EXL3-3.65bpw-turboderp:
+mtp-rt/ dense.bin 69,106,688 B + experts.bin 226,492,416 B - byte-identical to the known-good
+4.5bpw export (same rt layout across quants); draft_vocab.bin copied from terminal/data (identical
+to the 4.5 copy). tokenizer/ vocab 248320 filled, merges 247587, added 33, specials 27 - matches
+the fork EXL3.md measured numbers; round-trip 16/16 ok.
+---
+ tools/exl3/mtp_exl3_to_rt.py    | 316 ++++++++++++++++++++++++++
+ tools/exl3/tokenizer_to_pack.py | 319 ++++++++++++++++++++++++++
+ tools/strata_tokenizer.py       | 386 ++++++++++++++++++++++++++++++++
+ 3 files changed, 1021 insertions(+)
+ create mode 100644 tools/exl3/mtp_exl3_to_rt.py
+ create mode 100644 tools/exl3/tokenizer_to_pack.py
+ create mode 100644 tools/strata_tokenizer.py
+
+diff --git a/tools/exl3/mtp_exl3_to_rt.py b/tools/exl3/mtp_exl3_to_rt.py
+new file mode 100644
+index 000000000..9003b2c98
+--- /dev/null
++++ b/tools/exl3/mtp_exl3_to_rt.py
+@@ -0,0 +1,316 @@
++#!/usr/bin/env python3
++"""Build a Strata MTP rt/ directory directly from an EXL3 checkpoint containing bundled mtp.* tensors.
++
++Usage:
++    .venv/bin/python tools/exl3/mtp_exl3_to_rt.py --model-dir <exl3_dir> --out <rt_dir>
++"""
++from __future__ import annotations
++
++import argparse
++from concurrent.futures import ThreadPoolExecutor
++import json
++import os
++import shutil
++import struct
++import sys
++import threading
++import time
++from pathlib import Path
++import numpy as np
++
++
++def _mul1_lut() -> np.ndarray:
++    w = np.arange(65536, dtype=np.uint64)
++    x = (w * np.uint64(0x83DCD12D)) & np.uint64(0xFFFFFFFF)
++    s = ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF)).astype(np.uint16)
++    h = (np.uint16(0x6400) + s).view(np.float16).astype(np.float32)
++    return (h * np.float32(0.00676727294921875) - np.float32(10.3828125)).astype(np.float16)
++
++
++LUT = _mul1_lut()
++
++
++def _build_perm():
++    perm = []
++    for t in range(32):
++        r0 = (t % 4) * 2
++        c0 = t // 4
++        perm.extend([
++            (r0, c0), (r0 + 1, c0), (r0 + 8, c0), (r0 + 9, c0),
++            (r0, c0 + 8), (r0 + 1, c0 + 8), (r0 + 8, c0 + 8), (r0 + 9, c0 + 8),
++        ])
++    return np.array([p[0] for p in perm], dtype=np.int32), np.array([p[1] for p in perm], dtype=np.int32)
++
++
++PERM_R, PERM_C = _build_perm()
++
++
++def _fwht128_mat() -> np.ndarray:
++    h = np.array([[1.0]], dtype=np.float32)
++    for _ in range(7):
++        h = np.block([[h, h], [h, -h]])
++    return h / np.sqrt(128.0).astype(np.float32)
++
++
++H128 = _fwht128_mat()
++
++
++def decode_exl3_linear_f32_transposed(trellis_u16: np.ndarray, suh_f16: np.ndarray, svh_f16: np.ndarray) -> np.ndarray:
++    """Decode EXL3 [ki, nj, P] (integer K = P/16 or half-integer K+0.5 = P/16, mul1) -> float32 [out, in]."""
++    ki, nj, P = trellis_u16.shape
++    if P % 8 != 0 or P < 16 or P > 128:
++        raise ValueError(f"expected integer or half-integer EXL3 K (P=16*K), got P={P}")
++    two_k = P // 8
++    nw = 4 * two_k
++    ring_bits = 128 * two_k
++    p32 = np.ascontiguousarray(trellis_u16).view(np.uint32).reshape(ki * nj, nw)
++
++    v = np.arange(256, dtype=np.int32)
++    if two_k % 2 == 0:
++        K = two_k // 2
++        b_end = (v + 1) * K
++    else:
++        K = two_k // 2
++        # Half-integer EXL3 trellis alternates K+1 and K bits per value.
++        b_end = ((v + 1) // 2) * (K + 1) + (v + 1 - (v + 1) // 2) * K
++    b0 = b_end - 16 + ring_bits
++    b2 = b0 + 16
++    i0 = (b0 >> 5) % nw
++    i1 = ((b2 - 1) >> 5) % nw
++    s1 = (((b2 - 1) | 31) + 1 - b2).astype(np.uint64)
++
++    w0 = p32[:, i0].astype(np.uint64)
++    w1 = p32[:, i1].astype(np.uint64)
++    win = (((w0 << np.uint64(32)) | w1) >> s1[None, :]).astype(np.uint16)
++    vals = LUT[win].astype(np.float32)
++
++    tiles = np.empty((ki, nj, 16, 16), dtype=np.float32)
++    tiles[:, :, PERM_R, PERM_C] = vals.reshape(ki, nj, 256)
++    w_hat = tiles.transpose(0, 2, 1, 3).reshape(ki * 16, nj * 16)
++    k_dim, n_dim = ki * 16, nj * 16
++    w1 = np.einsum("ab,ibjn->iajn", H128, w_hat.reshape(k_dim // 128, 128, n_dim // 128, 128), optimize=True)
++    w2 = np.einsum("iajb,bc->iajc", w1, H128, optimize=True).reshape(k_dim, n_dim)
++    w2 *= suh_f16.astype(np.float32)[:, None]
++    w2 *= svh_f16.astype(np.float32)[None, :]
++    return np.ascontiguousarray(w2.T)
++
++
++def q8_0(x: np.ndarray) -> bytes:
++    b = x.reshape(-1, 32).astype(np.float32)
++    amax = np.abs(b).max(axis=1)
++    d = amax / 127.0
++    inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0).astype(np.float32)
++    v = b * inv[:, None]
++    q = (np.sign(v) * np.floor(np.abs(v) + 0.5)).astype(np.int8)
++    out = np.empty((b.shape[0], 34), dtype=np.uint8)
++    out[:, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
++    out[:, 2:] = q.view(np.uint8)
++    return out.tobytes()
++
++
++def q2_0_blocks(w: np.ndarray) -> np.ndarray:
++    x = w.reshape(-1, 64).astype(np.float32)
++    amax = np.abs(x).max(axis=1, keepdims=True)
++    best_err = np.full((x.shape[0], 1), np.inf, dtype=np.float32)
++    best_d = np.zeros_like(amax)
++    for f in np.linspace(0.5, 1.0, 17, dtype=np.float32):
++        d = amax * f
++        inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
++        q = np.clip(np.rint(x * inv), -1, 2)
++        err = ((q * d - x) ** 2).sum(axis=1, keepdims=True)
++        better = err < best_err
++        best_err = np.where(better, err, best_err)
++        best_d = np.where(better, d, best_d)
++    d16 = best_d.astype(np.float16)
++    d = d16.astype(np.float32)
++    inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
++    codes = (np.clip(np.rint(x * inv), -1, 2) + 1).astype(np.uint8)
++    c = codes.reshape(-1, 16, 4)
++    packed = (c[:, :, 0] | (c[:, :, 1] << 2) | (c[:, :, 2] << 4) | (c[:, :, 3] << 6)).astype(np.uint8)
++    out = np.empty((x.shape[0], 18), dtype=np.uint8)
++    out[:, :2] = d16.view(np.uint8).reshape(-1, 2)
++    out[:, 2:] = packed
++    return out
++
++
++def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
++    u32 = x.astype(np.float32).view(np.uint32)
++    r = (u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
++    return r.astype(np.uint16)
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--model-dir", required=True)
++    ap.add_argument("--out", required=True)
++    args = ap.parse_args()
++
++    model_dir = Path(args.model_dir)
++    out_dir = Path(args.out)
++    out_dir.mkdir(parents=True, exist_ok=True)
++    cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
++    tc = cfg.get("text_config", cfg)
++    H = tc["hidden_size"]
++    FF = tc["moe_intermediate_size"]
++    NE = tc["num_experts"]
++    blob_bytes = 3 * (H * FF * 18 // 64)
++
++    idx = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
++    shards = {}
++    io_lock = threading.Lock()
++    for k, fn in idx.items():
++        if k.startswith("mtp.") and fn not in shards:
++            p = model_dir / fn
++            f = open(p, "rb")
++            hlen = struct.unpack("<Q", f.read(8))[0]
++            hdr = json.loads(f.read(hlen))
++            shards[fn] = (f, 8 + hlen, hdr)
++
++
++    # WIP adaptation (documented deviation from the fork copy): turboderp exports keep the MTP tensors
++    # in a sibling mtp*.safetensors while index.json maps every mtp.* key at the trunk shards (verified
++    # on Qwen4-35B-A3B-EXL3-3.65bpw-turboderp: model-0000{1,2,3} hold 0 mtp tensors, mtp3.safetensors
++    # holds all 3131). Keys the indexed shard's header lacks resolve from these files instead; on a
++    # truthful index (the fork's 4.5bpw model) `stray` stays empty and behavior is unchanged.
++    stray = {}
++    for p in sorted(model_dir.glob("mtp*.safetensors")):
++        sf = open(p, "rb")
++        shlen = struct.unpack("<Q", sf.read(8))[0]
++        shdr = json.loads(sf.read(shlen))
++        for k in shdr:
++            if k.startswith("mtp.") and k not in stray:
++                stray[k] = (sf, 8 + shlen, shdr)
++    def read_raw(name: str):
++        fn = idx[name]
++        f, dstart, hdr = shards[fn]
++        meta = hdr.get(name)
++        if meta is None:
++            f, dstart, hdr = stray[name]   # turboderp: the sibling mtp*.safetensors holds it
++            meta = hdr[name]
++        off0 = dstart + meta["data_offsets"][0]
++        sz = meta["data_offsets"][1] - meta["data_offsets"][0]
++        if hasattr(os, "pread"):
++            raw = os.pread(f.fileno(), sz, off0)
++        else:
++            with io_lock:
++                f.seek(off0)
++                raw = f.read(sz)
++        dt = meta["dtype"]
++        sh = meta["shape"]
++        if dt == "I16":
++            return np.frombuffer(raw, dtype="<u2").reshape(sh), dt
++        if dt == "F16":
++            return np.frombuffer(raw, dtype="<f2").reshape(sh), dt
++        if dt == "BF16":
++            u16 = np.frombuffer(raw, dtype="<u2").reshape(sh)
++            return (u16.astype(np.uint32) << 16).view(np.float32), dt
++        if dt == "F32":
++            return np.frombuffer(raw, dtype="<f4").reshape(sh), dt
++        raise ValueError(f"unsupported dtype {dt} for {name}")
++
++    def decode_linear(base: str) -> np.ndarray:
++        tr, _ = read_raw(base + ".trellis")
++        suh, _ = read_raw(base + ".suh")
++        svh, _ = read_raw(base + ".svh")
++        return decode_exl3_linear_f32_transposed(tr, suh, svh)
++
++    def pack_one_expert(e: int) -> bytes:
++        stem = f"mtp.layers.0.mlp.experts.{e}"
++        gw = decode_linear(f"{stem}.gate_proj")
++        uw = decode_linear(f"{stem}.up_proj")
++        dw = decode_linear(f"{stem}.down_proj")
++        gb = q2_0_blocks(gw).reshape(FF, H // 64, 18)
++        ub = q2_0_blocks(uw).reshape(FF, H // 64, 18)
++        inter = np.empty((2 * FF, H // 64, 18), dtype=np.uint8)
++        inter[0::2] = gb
++        inter[1::2] = ub
++        db = q2_0_blocks(dw).reshape(H, FF // 64, 18)
++        raw_exp = b"".join([
++            inter[:, :, 2:].tobytes(),
++            db[:, :, 2:].tobytes(),
++            inter[:, :, :2].tobytes(),
++            db[:, :, :2].tobytes(),
++        ])
++        assert len(raw_exp) == blob_bytes
++        return raw_exp
++
++    t0 = time.time()
++    workers = min(8, os.cpu_count() or 4)
++    print(f"Packing {NE} bundled EXL3 MTP experts -> {out_dir} ({workers} workers) ...", flush=True)
++    with open(out_dir / "experts.bin", "wb") as ef, ThreadPoolExecutor(max_workers=workers) as ex:
++        for e, raw_exp in enumerate(ex.map(pack_one_expert, range(NE))):
++            ef.write(raw_exp)
++            if (e + 1) % 64 == 0:
++                print(f"  experts {e + 1}/{NE} ({time.time() - t0:.1f}s)", flush=True)
++
++    dense_specs = [
++        ("fc_embedding.weight", "mtp.fc_embedding", "exl3_q8"),
++        ("fc_hidden.weight", "mtp.fc_hidden", "exl3_q8"),
++        ("hyper_connection_mixer.hc_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight", "norm1"),
++        ("hyper_connection_mixer.input_mix_weight_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight", "bf16"),
++        ("hyper_connection_mixer.input_mix_weight_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight", "bf16"),
++        ("attn_hyper_connection.block_inject_weight.weight", "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", "bf16"),
++        ("attn_hyper_connection.hc_norm.weight", "mtp.layers.0.attn_hyper_connection.hc_norm.weight", "norm1"),
++        ("attn_hyper_connection.input_mix_weight_down.weight", "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", "bf16"),
++        ("attn_hyper_connection.input_mix_weight_up.weight", "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", "bf16"),
++        ("mlp.gate.weight", "mtp.layers.0.mlp.gate.weight", "bf16"),
++        ("mlp.shared_expert.down_proj.weight", "mtp.layers.0.mlp.shared_expert.down_proj", "exl3_q8"),
++        ("mlp.shared_expert.gate_proj.weight", "mtp.layers.0.mlp.shared_expert.gate_proj", "exl3_q8"),
++        ("mlp.shared_expert.up_proj.weight", "mtp.layers.0.mlp.shared_expert.up_proj", "exl3_q8"),
++        ("mlp.shared_expert_gate.weight", "mtp.layers.0.mlp.shared_expert_gate.weight", "bf16"),
++        ("mlp_hyper_connection.block_inject_weight.weight", "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", "bf16"),
++        ("mlp_hyper_connection.hc_norm.weight", "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", "norm1"),
++        ("mlp_hyper_connection.input_mix_weight_down.weight", "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", "bf16"),
++        ("mlp_hyper_connection.input_mix_weight_up.weight", "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", "bf16"),
++        ("self_attn.indexer.index_qk_proj.weight", "mtp.layers.0.self_attn.indexer.index_qk_proj", "exl3_q8"),
++        ("self_attn.indexer.k_layernorm.weight", "mtp.layers.0.self_attn.indexer.k_layernorm.weight", "norm1"),
++        ("self_attn.indexer.q_layernorm.weight", "mtp.layers.0.self_attn.indexer.q_layernorm.weight", "norm1"),
++        ("self_attn.k_norm.weight", "mtp.layers.0.self_attn.k_norm.weight", "norm1"),
++        ("self_attn.k_proj.weight", "mtp.layers.0.self_attn.k_proj", "exl3_q8"),
++        ("self_attn.o_proj.weight", "mtp.layers.0.self_attn.o_proj", "exl3_q8"),
++        ("self_attn.q_norm.weight", "mtp.layers.0.self_attn.q_norm.weight", "norm1"),
++        ("self_attn.q_proj.weight", "mtp.layers.0.self_attn.q_proj", "exl3_q8"),
++        ("self_attn.v_proj.weight", "mtp.layers.0.self_attn.v_proj", "exl3_q8"),
++        ("pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_embedding.weight", "norm1"),
++        ("pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_hidden.weight", "norm1"),
++    ]
++
++    lines = []
++    off = 0
++    with open(out_dir / "dense.bin", "wb") as df:
++        for short, hf_name, mode in dense_specs:
++            if mode == "exl3_q8":
++                w = decode_linear(hf_name)
++                rows, cols = w.shape
++                raw, kind = q8_0(w), "q8_0"
++            elif mode == "norm1":
++                arr, _ = read_raw(hf_name)
++                f32 = arr.astype(np.float32).reshape(-1) + np.float32(1.0)
++                rows, cols = 1, f32.size
++                raw, kind = f32.tobytes(), "f32"
++            elif mode == "bf16":
++                arr, _ = read_raw(hf_name)
++                f32 = arr.astype(np.float32).reshape(arr.shape[0], -1)
++                rows, cols = f32.shape
++                raw, kind = f32_to_bf16_u16(f32).tobytes(), "bf16"
++            pad = (-off) % 256
++            df.write(b"\0" * pad)
++            off += pad
++            df.write(raw)
++            lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
++            off += len(raw)
++
++    root = Path(__file__).resolve().parents[2]
++    dv = root / "data/draft_vocab.bin"
++    if dv.is_file() and not (out_dir / "draft_vocab.bin").exists():
++        shutil.copyfile(dv, out_dir / "draft_vocab.bin")
++    (out_dir / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
++
++    for f, _, _ in shards.values():
++        f.close()
++    print(f"Done in {time.time() - t0:.1f}s -> experts.bin {NE * blob_bytes / 1048576:.1f} MiB, dense.bin {off / 1048576:.1f} MiB")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tools/exl3/tokenizer_to_pack.py b/tools/exl3/tokenizer_to_pack.py
+new file mode 100644
+index 000000000..887f307df
+--- /dev/null
++++ b/tools/exl3/tokenizer_to_pack.py
+@@ -0,0 +1,319 @@
++r"""Convert a HuggingFace tokenizer directory (as shipped with the EXL3 model) into the pack's
++`tokenizer/` layout that tools/strata_tokenizer.py and serve/ read.
++
++    python3 tools/exl3/tokenizer_to_pack.py --hf <hf_model_dir> --out <pack_dir>
++
++The HF model has `tokenizer.json` (base vocab + added tokens), `merges.txt`, `tokenizer_config.json`,
++`chat_template.jinja`, and `config.json` (embedding rows).  The pack wants `vocab.json` (token -> id
++map), `merges.txt`, `token_type.json` (ggml token types), `tokenizer.json` (config), and the template.
++The family is `config.json`'s `model_type`:
++
++* Qwen3.8-Flash-Next (none / anything else): the BPE is identical to the GGUF's (247,587 merges,
++  `qwen35` pretokenizer), so no new tokenizer is needed; this just reshapes the files.  See
++  docs/EXL3.md and the research note in the PR.
++* `mimo_v2` (MiMo-V2.6-Flash, notes/MIMO-V2-PORT.md): a Qwen2-style BPE (151,643 base tokens,
++  151,387 merges) whose tokenizer.json DECLARES its own pre-tokenizer regex - the qwen35 one does not
++  fit it: qwen35 keeps a combining mark inside the letter run (`[\p{L}\p{M}]+`), MiMo's regex has
++  plain `\p{L}+` and no `\p{M}` in the punctuation class, so the same text splits into different
++  pieces and BPE gives different ids.  The pack therefore ships the declared regex verbatim
++  (`pre_pattern`), the declared NFC normalizer (`normalizer`; decode(encode(s)) is NFC(s), exactly as
++  the HF tokenizer's own round trip is), pads to the config's vocab_size 152576, and names the
++  dflash drafter's mask token (151675, one id past the last added token - the bf16 draft config's
++  `dflash_config.mask_token_id`; never text, so it stays type UNUSED like the padding around it).
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import pathlib
++import sys
++
++HERE = pathlib.Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE.parent))
++from strata_tokenizer import QWEN35_PATTERN          # noqa: E402
++
++# ggml token types (as the pack's token_type.json uses them)
++NORMAL, UNKNOWN, CONTROL, USER_DEFINED, UNUSED = 1, 2, 3, 4, 5
++
++# The dflash drafter's mask row (notes/MIMO-V2-PORT.md section 1: `dflash-bf16/config.json`
++# `dflash_config.mask_token_id` 151675, one id past the last added token 151674 `<|mimo_audio_end|>`).
++# The tokenizer files never name it - it is never text - so the family constant is the source.
++MIMO_MASK_ID = 151675
++MIMO_MASK_TOKEN = "<|mask|>"
++
++
++def declared_pattern(tj: dict) -> str:
++    """The pre-tokenizer regex a HF `tokenizer.json` declares: a Sequence whose first step is a Split
++    with a `Regex` pattern (the shape Qwen2 / Qwen3 / MiMo tokenizer.json files use), or that Split
++    alone.  The ByteLevel step after it is the byte mapping every pack already applies.  Any other
++    shape is an error, not a fallback to some lookalike pattern: the split decides the ids."""
++    pre = tj.get("pre_tokenizer") or {}
++    steps = pre.get("pretokenizers") if pre.get("type") == "Sequence" else [pre]
++    for step in steps or []:
++        pat = (step or {}).get("pattern") if isinstance(step, dict) else None
++        if isinstance(step, dict) and step.get("type") == "Split" and isinstance(pat, dict):
++            rx = pat.get("Regex")
++            if rx:
++                return rx
++    raise ValueError("tokenizer.json's pre_tokenizer declares no Split/Regex pattern (%s...); this tool "
++                     "ships what the file declares, and here there is nothing to ship" % json.dumps(pre)[:120])
++
++
++def declared_normalizer(tj: dict) -> str | None:
++    """The `normalizer` a HF `tokenizer.json` declares, as a unicodedata form name ("NFC").  None for
++    the null normalizer of the Qwen EXL3 exports.  Anything else (NMT, lowercase, a sequence, ...) is
++    a family this pack format does not carry yet: said loudly here, not discovered as bad ids."""
++    n = tj.get("normalizer")
++    if not n:
++        return None
++    form = n.get("type") if isinstance(n, dict) else None
++    if form in ("NFC", "NFD", "NFKC", "NFKD"):
++        return form
++    raise ValueError("tokenizer.json declares a normalizer the pack does not carry: %s" % json.dumps(n)[:120])
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--hf", required=True, help="directory with tokenizer.json / merges.txt / config.json")
++    ap.add_argument("--out", required=True, help="pack directory; tokenizer/ is written under it")
++    ap.add_argument("--check", action="store_true", help="round-trip a corpus through the pack tokenizer")
++    ap.add_argument("--mask-token-id", type=int, default=MIMO_MASK_ID,
++                    help="the dflash drafter's mask row (default %d, the family's; a synthetic fixture can "
++                         "lower it)" % MIMO_MASK_ID)
++    args = ap.parse_args()
++
++    hf = pathlib.Path(args.hf)
++    tj = json.loads((hf / "tokenizer.json").read_text(encoding="utf-8"))
++    base = tj["model"]["vocab"]                        # token -> id
++    added = tj.get("added_tokens", [])
++
++    cfg = json.loads((hf / "config.json").read_text(encoding="utf-8"))
++    vocab_size = (cfg.get("text_config", {}) or cfg).get("vocab_size")
++    mimo = cfg.get("model_type") == "mimo_v2"
++    mask_id = args.mask_token_id
++    if mimo and not isinstance(vocab_size, int):
++        raise SystemExit("mimo_v2 config.json has no vocab_size: the pack pads up to it")
++
++    # tokenizer_config.json: the added-token list of record (every special above the base vocab) and,
++    # for MiMo, the eos/pad/bos spellings cross-checked against the config's ids and the template
++    # fallback when the repo ships no separate chat_template.jinja.
++    tcfg = json.loads((hf / "tokenizer_config.json").read_text(encoding="utf-8")) \
++        if (hf / "tokenizer_config.json").exists() else {}
++    decoder = {int(i): v for i, v in (tcfg.get("added_tokens_decoder") or {}).items()}
++    if mimo and decoder:
++        by_id = {a["id"]: (a["content"], a.get("special", False)) for a in added}
++        if {i: v["content"] for i, v in decoder.items()} != {i: c for i, (c, _) in by_id.items()}:
++            raise SystemExit("tokenizer_config.json's added_tokens_decoder disagrees with tokenizer.json's "
++                             "added_tokens: which one is the tokenizer?")
++
++    max_id = max([max(base.values())] + [a["id"] for a in added])
++    size = max(vocab_size or 0, max_id + 1)
++
++    tokens = [""] * size
++    types = [UNUSED] * size
++    for tok, i in base.items():
++        tokens[i] = tok
++        types[i] = NORMAL
++    special_ids: dict[str, int] = {}
++    for a in added:
++        i, tok, sp = a["id"], a["content"], a.get("special", False)
++        tokens[i] = tok
++        types[i] = CONTROL if sp else USER_DEFINED
++        if sp:
++            special_ids[tok] = i
++
++    if (hf / "merges.txt").is_file():
++        merges = [ln for ln in (hf / "merges.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
++    else:
++        raw_merges = tj.get("model", {}).get("merges") or []
++        if not raw_merges:
++            raise SystemExit(f"neither {hf / 'merges.txt'} nor tokenizer.json model.merges is present")
++        merges = [" ".join(m) if isinstance(m, list) else str(m) for m in raw_merges]
++
++    # The embedding has `vocab_size` rows but the tokenizer defines fewer; the tail is untrained
++    # padding.  The engine's Tokenizer requires unique tokens, so name them uniquely (never emitted,
++    # never matched: type UNUSED, not in the special/always alternations).  MiMo's mask row is padding
++    # to the target model too, but the dflash drafter addresses it by id, so it gets its own name.
++    for i in range(size):
++        if not tokens[i]:
++            tokens[i] = MIMO_MASK_TOKEN if (mimo and i == mask_id) else "<|reserved_%d|>" % i
++
++    out = pathlib.Path(args.out) / "tokenizer"
++    out.mkdir(parents=True, exist_ok=True)
++    (out / "vocab.json").write_text(json.dumps({token: i for i, token in enumerate(tokens)}, ensure_ascii=False), encoding="utf-8")
++    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
++    (out / "token_type.json").write_text(json.dumps(types), encoding="utf-8")
++
++    pattern, normalizer = QWEN35_PATTERN, None
++    pack_cfg = {
++        "model": "gpt2",
++        "pre": "qwen35",
++        "vocab_size": size,
++        "n_merges": len(merges),
++        "special_ids": special_ids,
++        "add_bos_token": False,
++        "pre_pattern": pattern,
++        "pre_pattern_source": "HF tokenizer.json (same qwen35 pattern as the GGUF)",
++    }
++    if mimo:
++        pattern = declared_pattern(tj)
++        normalizer = declared_normalizer(tj)
++        # the config's ids, said with the strings the tokenizer really has there (eos <|im_end|>
++        # 151645, pad <|endoftext|> 151643, no bos: MiMo numbers the Qwen specials a Qwen2 vocab does)
++        eos, pad, bos = cfg.get("eos_token_id"), cfg.get("pad_token_id"), cfg.get("bos_token_id")
++        for i, name in ((eos, "eos_token"), (pad, "pad_token")):
++            if isinstance(i, int) and tcfg.get(name) and tokens[i] != tcfg[name]:
++                raise SystemExit("config.json's %s id %d is %r in the vocabulary, tokenizer_config.json says %r"
++                                 % (name, i, tokens[i], tcfg[name]))
++        if not isinstance(eos, int) or not isinstance(pad, int):
++            raise SystemExit("mimo_v2 config.json needs eos_token_id and pad_token_id")
++        if not max_id < mask_id < size:
++            raise SystemExit("the dflash mask id %d must sit between the last declared token %d and the "
++                             "vocab_size %d; the family constant is stale" % (mask_id, max_id, size))
++        pack_cfg.update({
++            "pre": "mimo_v2",
++            "pre_pattern": pattern,
++            "pre_pattern_source": "HF tokenizer.json pre_tokenizer Split/Regex, verbatim (Qwen2-style: no \\p{M})",
++            "normalizer": normalizer,
++            "eos_token_id": eos,
++            "pad_token_id": pad,
++            "bos_token_id": bos,
++            "mask_token_id": mask_id,
++            "mask_token": tokens[mask_id],
++            # every token above the base vocab, from tokenizer_config.json's added_tokens_decoder
++            "added_special_tokens": [{"id": i, "content": tokens[i], "special": types[i] == CONTROL}
++                                     for i in sorted(decoder)] if decoder else
++                                    [{"id": a["id"], "content": a["content"], "special": a.get("special", False)}
++                                     for a in added],
++        })
++    (out / "tokenizer.json").write_text(json.dumps(pack_cfg, ensure_ascii=False, indent=1), encoding="utf-8")
++
++    # the model's own chat template, as a separate file when the repo ships one (MiMo does; the same
++    # text embedded in tokenizer_config.json differs only by a blank line), else that embedded one
++    tpl = hf / "chat_template.jinja"
++    text = tpl.read_text(encoding="utf-8") if tpl.exists() else tcfg.get("chat_template")
++    if not text and cfg.get("model_type") == "qwen4_moe":
++        # Exact Jinja rendering of Qwen4ChatEncoder (encoding_qwen4.py):
++        #   - Leading system turn carries `Reasoning effort is set to <eff>.` AND, when tools are supplied,
++        #     the `# Tools ... <tools> ... </tools>` JSON schemas + `<tool_call><function=...>` specification.
++        #   - Assistant turns render tight `<think>...</think>` + trimmed content + inline `<tool_call>` blocks,
++        #     preserving exact token-level prefix cache reuse across multi-turn agent tool loops.
++        #   - Tool responses render as `<|im_start|>tool\n...\n<|im_end|>\n` (no legacy <tool_response> wrapper).
++        text = (
++            "{%- macro render_content(content) -%}\n"
++            "{%- if content is string -%}{{- content -}}\n"
++            "{%- elif content is iterable and content is not mapping -%}\n"
++            "{%- for item in content -%}\n"
++            "{%- if item is string -%}{{- item -}}\n"
++            "{%- elif 'image' in item or 'image_url' in item or item.get('type') == 'image' -%}\n"
++            "{{- '<|vision_start|><|image_pad|><|vision_end|>' -}}\n"
++            "{%- elif 'video' in item or 'video_url' in item or item.get('type') == 'video' -%}\n"
++            "{{- '<|vision_start|><|video_pad|><|vision_end|>' -}}\n"
++            "{%- elif 'audio' in item or 'audio_url' in item or item.get('type') == 'audio' -%}\n"
++            "{{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}\n"
++            "{%- elif 'text' in item -%}{{- item.text -}}\n"
++            "{%- endif -%}\n"
++            "{%- endfor -%}\n"
++            "{%- endif -%}\n"
++            "{%- endmacro -%}\n"
++            "{%- if enable_thinking is defined and enable_thinking is false -%}\n"
++            "{%- set eff = 'off' -%}\n"
++            "{%- elif reasoning_effort is defined and reasoning_effort in ('off', 'none', 'disabled') -%}\n"
++            "{%- set eff = 'off' -%}\n"
++            "{%- elif reasoning_effort is defined and reasoning_effort in ('xhigh', 'high', 'low') -%}\n"
++            "{%- set eff = reasoning_effort -%}\n"
++            "{%- else -%}\n"
++            "{%- set eff = 'high' -%}\n"
++            "{%- endif -%}\n"
++            "{{- '<|im_start|>system\\nReasoning effort is set to ' ~ eff ~ '.' -}}\n"
++            "{%- if tools and tools is iterable and tools is not mapping -%}\n"
++            "{{- '\\n\\n# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\\n' -}}\n"
++            "{%- for tool in tools -%}\n"
++            "{%- set wrapped = tool if ('type' in tool and 'function' in tool) else {'type': 'function', 'function': tool} -%}\n"
++            "{{- (wrapped | tojson) ~ '\\n' -}}\n"
++            "{%- endfor -%}\n"
++            "{{- '</tools>\\n\\nIf you choose to call a function, use exactly this format:\\n<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n"
++            "{%- endif -%}\n"
++            "{{- '<|im_end|>\\n' -}}\n"
++            "{%- set ns = namespace(last_user=-1) -%}\n"
++            "{%- for m in messages -%}\n"
++            "{%- if m.role == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}\n"
++            "{%- endfor -%}\n"
++            "{%- for message in messages -%}\n"
++            "{%- set role = 'system' if message.role == 'developer' else message.role -%}\n"
++            "{%- set content = render_content(message.content) -%}\n"
++            "{%- if role == 'system' or role == 'user' -%}\n"
++            "{{- '<|im_start|>' ~ role ~ '\\n' ~ content ~ '<|im_end|>\\n' -}}\n"
++            "{%- elif role == 'tool' -%}\n"
++            "{{- '<|im_start|>tool\\n' ~ content ~ '\\n<|im_end|>\\n' -}}\n"
++            "{%- elif role == 'assistant' -%}\n"
++            "{%- set raw_rc = '' -%}\n"
++            "{%- if not (preserve_thinking is defined and preserve_thinking is false and ns.last_user >= 0 and loop.index0 < ns.last_user) -%}\n"
++            "{%- if message.reasoning_content is defined and message.reasoning_content is string -%}\n"
++            "{%- set raw_rc = message.reasoning_content -%}\n"
++            "{%- elif message.reasoning is defined and message.reasoning is string -%}\n"
++            "{%- set raw_rc = message.reasoning -%}\n"
++            "{%- endif -%}\n"
++            "{%- endif -%}\n"
++            "{%- set rc = raw_rc|trim -%}\n"
++            "{%- if rc.startswith('<think>') -%}{%- set rc = rc[7:] -%}{%- endif -%}\n"
++            "{%- if rc.endswith('</think>') -%}{%- set rc = rc[:-8] -%}{%- endif -%}\n"
++            "{%- set rc = rc|trim -%}\n"
++            "{{- '<|im_start|>assistant\\n<think>' ~ rc ~ '</think>' ~ (content|trim) -}}\n"
++            "{%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping -%}\n"
++            "{%- for tc in message.tool_calls -%}\n"
++            "{%- if tc.function is defined -%}{%- set tc = tc.function -%}{%- endif -%}\n"
++            "{{- '<tool_call>\\n<function=' ~ tc.name ~ '>\\n' -}}\n"
++            "{%- if tc.arguments is mapping -%}\n"
++            "{%- for k, v in tc.arguments|items -%}\n"
++            "{{- '<parameter=' ~ k ~ '>\\n' ~ (v if v is string else (v | tojson)) ~ '\\n</parameter>\\n' -}}\n"
++            "{%- endfor -%}\n"
++            "{%- endif -%}\n"
++            "{{- '</function>\\n</tool_call>' -}}\n"
++            "{%- endfor -%}\n"
++            "{%- endif -%}\n"
++            "{{- '<|im_end|>\\n' -}}\n"
++            "{%- endif -%}\n"
++            "{%- endfor -%}\n"
++            "{%- if add_generation_prompt -%}\n"
++            "{{- '<|im_start|>assistant\\n<think>' ~ ('</think>' if eff == 'off' else '') -}}\n"
++            "{%- endif -%}\n"
++        )
++    if text:
++        (out / "chat_template.jinja").write_text(text, encoding="utf-8", newline="\n")
++
++    if mimo:
++        print("wrote %s: MiMo v2 vocab %d (base %d + %d added + %d padding), merges %d, specials %d, "
++              "eos %d, pad %d, mask %d (%s), normalizer %s"
++              % (out, size, len(base), len(added), size - max_id - 1, len(merges), len(special_ids),
++                 eos, pad, mask_id, MIMO_MASK_TOKEN, normalizer or "none"))
++    else:
++        print("wrote %s: vocab %d (filled %d), merges %d, added %d, specials %d"
++              % (out, size, sum(1 for t in tokens if t), len(merges), len(added), len(special_ids)))
++
++    if args.check:
++        from strata_tokenizer import Tokenizer
++        tk = Tokenizer(tokens, merges, types, pack_cfg["pre"], special_ids,
++                       pre_pattern=pattern, normalizer=normalizer)
++        corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
++                  "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c", "\u0645\u0631\u062d\u0628\u0627",
++                  "\U0001f600\U0001f680\U0001f1fa\U0001f1f8", "e\u0301\u0301 combining", "\x00\x01\x7f control",
++                  "\u00a0non-breaking\u00a0space", "1234567890", "MixedCASE_and-dashes", "\r\n\r\n", "\u2028\u2029",
++                  "x" * 5000]
++        bad = 0
++        for s in corpus:
++            want = s
++            if normalizer:
++                import unicodedata
++                want = unicodedata.normalize(normalizer, s)
++            if tk.decode(tk.encode(s)) != want:
++                bad += 1
++                print("  ROUND-TRIP FAIL: %r" % s[:60])
++        print("round-trip: %d/%d ok%s" % (len(corpus) - bad, len(corpus),
++                                          " (against the %s of the input)" % normalizer if normalizer else ""))
++        return 1 if bad else 0
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tools/strata_tokenizer.py b/tools/strata_tokenizer.py
+new file mode 100644
+index 000000000..852558ee5
+--- /dev/null
++++ b/tools/strata_tokenizer.py
+@@ -0,0 +1,386 @@
++"""tools/strata_tokenizer.py - the tokenizer, as the reference implementation of record.
++
++WHY THIS EXISTS AND WHERE IT SITS.  The GGUF carries the whole tokenizer in metadata: `tokenizer.ggml.model`
++= `gpt2`, 248,320 `tokens`, 247,587 `merges`, `token_type`, `pre` = `qwen35`, and a Jinja `chat_template`.
++None of that needs the 35 GB of weights, so it is extracted into the pack's `tokenizer/` directory
++(docs/pack-format.md §6) and this module is what reads it back.  A C++ port follows and is tested against
++this one.
++
++THE DECISIVE PROPERTY IS THE ROUND TRIP.  Byte-level BPE maps each BYTE to a printable unicode character so
++that any UTF-8 input is representable with no UNK token.  Every failure mode of that mapping - the wrong
++offset for a byte, a merge applied in the wrong order, a pre-tokenizer split that drops a character - still
++produces plausible token ids.  `decode(encode(s)) == s` is the check that sees them, and it is exact because
++the byte layer is lossless.  It is asserted over a corpus chosen to hit the boundaries: multi-byte UTF-8,
++emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
++"""
++from __future__ import annotations
++
++import json
++import pathlib
++import sys
++
++import regex
++
++# ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
++def bytes_to_unicode() -> dict[int, str]:
++    """The GPT-2 byte encoder: 256 bytes -> 256 printable characters, reversibly.
++
++    Bytes 33..126, 161..172 and 174..255 map to themselves; the remaining 68 (space, newline, the C0
++    controls and the high range that would be invisible) are shifted into 256+n so that no byte is
++    unprintable.  The shift is the whole trick and getting its ORDER wrong is invisible in the output ids.
++    """
++    bs = (list(range(0x21, 0x7F)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100)))
++    cs = bs[:]
++    n = 0
++    for b in range(256):
++        if b not in bs:
++            bs.append(b)
++            cs.append(256 + n)
++            n += 1
++    return dict(zip(bs, (chr(c) for c in cs)))
++
++
++BYTE_TO_UNICODE = bytes_to_unicode()
++UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
++
++# The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
++# `.ref/llama.cpp/src/llama-vocab.cpp` L396, `case LLAMA_VOCAB_PRE_TYPE_QWEN35`.  The commented-out line
++# above it is the `tokenizer.json` original, and llama.cpp's active version differs from it - it spells the
++# contraction classes out instead of using `(?i:...)`, which is behaviourally the same.
++#
++# THE `\p{M}` IS THE WHOLE POINT OF THIS BEING TRANSCRIBED.  The QWEN3 pattern two cases earlier (L389) is
++# the same shape with `\p{L}` where this has `[\p{L}\p{M}]` and without `\p{M}` in the punctuation negation.
++# Writing the QWEN3 pattern for `qwen35` looks right, round-trips perfectly, and is wrong: a combining mark
++# is `\p{M}`, so without it the mark gets swallowed into the following punctuation run and a token like `_j`
++# never forms.  It cost 3 strings out of 1875 and only `tokenize_oracle_check` could see it.
++QWEN35_PATTERN = (
++    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
++    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
++    r"|\p{N}"
++    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
++    r"|\s*[\r\n]+"
++    r"|\s+(?!\S)"
++    r"|\s+"
++)
++
++
++class Tokenizer:
++    def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
++                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
++                 pre_pattern: str | None = None, normalizer: str | None = None):
++        self.tokens = tokens
++        self.pre = pre
++        self.token_types = token_types
++        self.special_ids = special_ids or {}
++        self.ids = {t: i for i, t in enumerate(tokens)}
++        if len(self.ids) != len(tokens):
++            raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
++                             % (len(tokens), len(self.ids)))
++        # Merge rules as (left, right) -> rank.  A merge list that is not a total order over its pairs, or one
++        # naming a token that is not in the vocabulary, would make BPE silently produce different ids than the
++        # model was trained with, so both are checked here rather than discovered as a bad answer later.
++        self.ranks: dict[tuple[str, str], int] = {}
++        for i, m in enumerate(merges):
++            parts = m.split(" ")
++            if len(parts) != 2:
++                raise ValueError("merge %d is not a pair: %r" % (i, m))
++            if parts[0] not in self.ids or parts[1] not in self.ids:
++                raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
++            self.ranks[(parts[0], parts[1])] = i
++        # The pre-tokenizer split is the pack's own, not a property of the BPE: a `qwen35` pack splits on
++        # QWEN35_PATTERN, and a family whose tokenizer.json declares another regex ships that regex verbatim in
++        # its tokenizer.json (pre_pattern) instead of being forced through this one.  MiMo v2 (Qwen2-style BPE,
++        # `\p{L}+` without the qwen35 `\p{M}`) is the first: the two patterns disagree on a combining mark, which
++        # changes the ids.  `None` (every pack before) keeps QWEN35_PATTERN, byte for byte.
++        self._re = regex.compile(pre_pattern or QWEN35_PATTERN)
++        # A Unicode normalization the source tokenizer.json declares (HF's `normalizer`, e.g. MiMo v2's NFC) is
++        # applied per run between special-token matches, not to the whole input: the whole-input offsets (the
++        # `plain` spans of #537, the literal marks of #554) stay valid, and no composition can reach across a
++        # special-token match anyway (the literals are ASCII, which NFC never changes).  `None` (every pack
++        # before) normalizes nothing.  With one, decode(encode(s)) is NFC(s), exactly as the HF tokenizer's
++        # own round trip is.
++        import unicodedata
++        self._norm = (lambda s: unicodedata.normalize(normalizer, s)) if normalizer else None
++        if normalizer:
++            unicodedata.is_normalized(normalizer, "")    # an unknown form is a build error, not silence
++
++        # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
++        # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
++        #
++        #   * type 4 (USER_DEFINED: `<think>`, `<tool_call>`, `<tool_response>`, ...) is matched ALWAYS,
++        #     with or without parse_special.
++        #   * type 3 (CONTROL: `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, ...) is matched ONLY when
++        #     parse_special is set.
++        #
++        # Measured, not assumed: with parse_special=False the oracle still emitted `<tool_response>` as one
++        # token and mine emitted four, and the three disagreements were exactly the type-4 cases while every
++        # type-3 case agreed.  Treating both classes alike costs 3 strings in 1229 and silently changes a chat
++        # prompt, because `<|im_end|>` decomposed into ordinary pieces is not the token the model expects.
++        self.special_tokens: dict[str, int] = {}
++        if token_types:
++            for i, ty in enumerate(token_types):
++                if ty in (3, 4):
++                    self.special_tokens[tokens[i]] = i
++        always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
++        self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
++        # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
++        # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
++        self._always_re = self._alt(always)
++        self._special_re = self._alt(list(self.special_tokens))
++        # Initialize once, rather than allocating a default dict and looking it up
++        # through __dict__.setdefault on each encoded segment or decoded token.
++        self._piece_ids: dict[str, list[int]] = {}
++        self._bytes_cache: dict[int, bytes] = {}
++
++    @staticmethod
++    def _alt(literals: list[str]):
++        if not literals:
++            return None
++        return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
++
++    # -------------------------------------------------------------- constructors
++    @classmethod
++    def from_gguf(cls, path) -> "Tokenizer":
++        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
++        from gguf_reader import GGUFFile
++        md = GGUFFile(pathlib.Path(path)).metadata
++        need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
++        missing = [k for k in need if k not in md]
++        if missing:
++            raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
++        model = md.get("tokenizer.ggml.model")
++        if model != "gpt2":
++            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
++        special = {k: int(md[k]) for k in md
++                   if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
++        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
++                   list(md.get("tokenizer.ggml.token_type") or []) or None,
++                   md.get("tokenizer.ggml.pre", "qwen35"), special)
++
++    # -------------------------------------------------------------- the algorithm
++    def _bpe(self, word: str) -> list[str]:
++        """Merge `word` (already byte-mapped) by LOWEST RANK first, repeatedly - not left to right.
++
++        Applying merges in list order rather than rank order is the classic BPE bug: it produces a different
++        segmentation and a plausible token count.
++
++        A word longer than HEAP_MIN symbols (a long CJK run, a minified blob: one pre-token piece of thousands of
++        bytes) goes to _bpe_heap, which applies the same merges in the same order without rescanning every pair
++        after each merge (#268: that rescan is O(n^2) and took seconds on an 8K-character CJK run).
++        """
++        if len(word) > self.HEAP_MIN:
++            return self._bpe_heap(word)
++        # `self` is read ONCE, here.  #1385: an interpreter (CPython 3.14.4) was seen handing this frame an int
++        # for `self` partway through the scan (`'int' object has no attribute 'ranks'`).  Nothing in this class
++        # can do that (no cache, decorator, slots or callback; a thread hammering test cannot make it happen),
++        # so the scan below works on a local and no longer re-reads `self` once per symbol pair.
++        ranks_get = self.ranks.get
++        parts = list(word)
++        while len(parts) > 1:
++            best, best_rank = None, None
++            for i in range(len(parts) - 1):
++                r = ranks_get((parts[i], parts[i + 1]))
++                if r is not None and (best_rank is None or r < best_rank):
++                    best, best_rank = i, r
++            if best is None:
++                break
++            parts[best:best + 2] = [parts[best] + parts[best + 1]]
++        return parts
++
++    HEAP_MIN = 64       # words up to this many symbols keep the scan above, unchanged
++
++    def _bpe_heap(self, word: str) -> list[str]:
++        """_bpe's result in O(n log n): the symbols as a linked list, every adjacent pair with a rank in a heap
++        keyed (rank, position).  Popping the lowest rank and then the lowest position is exactly the order the
++        scan picks (its strict `<` keeps the leftmost of equal ranks), and a symbol's position is where it starts
++        in the word, which only its left neighbour's merge can change - so a popped pair whose two symbols are
++        no longer the ones it was pushed with is stale and skipped."""
++        import heapq
++        parts = list(word)
++        n = len(parts)
++        nxt = list(range(1, n)) + [-1]
++        prv = list(range(-1, n - 1))
++        ranks = self.ranks
++        heap = []
++        for i in range(n - 1):
++            r = ranks.get((parts[i], parts[i + 1]))
++            if r is not None:
++                heap.append((r, i, parts[i], parts[i + 1]))
++        heapq.heapify(heap)
++        while heap:
++            r, i, left, right = heapq.heappop(heap)
++            j = nxt[i]
++            if parts[i] != left or j < 0 or parts[j] != right:
++                continue                                # stale: one of its symbols has merged since
++            parts[i] = left + right
++            parts[j] = None                             # j is gone: i takes its place in the list
++            k = nxt[j]
++            nxt[i] = k
++            if k >= 0:
++                prv[k] = i
++                r2 = ranks.get((parts[i], parts[k]))
++                if r2 is not None:
++                    heapq.heappush(heap, (r2, i, parts[i], parts[k]))
++            p = prv[i]
++            if p >= 0:
++                r2 = ranks.get((parts[p], parts[i]))
++                if r2 is not None:
++                    heapq.heappush(heap, (r2, p, parts[p], parts[i]))
++        return [s for s in parts if s is not None]
++
++    PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
++
++    def _encode_plain(self, text: str) -> list[int]:
++        out: list[int] = []
++        # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
++        # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
++        cache = self._piece_ids
++        if self._norm is not None:
++            text = self._norm(text)          # per run between special-token matches, not whole-input (see __init__)
++        for piece in self._re.findall(text):
++            got = cache.get(piece)
++            if got is None:
++                mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
++                got = []
++                for tok in self._bpe(mapped):
++                    i = self.ids.get(tok)
++                    if i is None:
++                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
++                    got.append(i)
++                if len(cache) < self.PIECE_CACHE_MAX:
++                    cache[piece] = got
++            out.extend(got)
++        return out
++
++    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
++        """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
++
++        The split happens on the RAW text, before the byte mapping, because a special token's string is a
++        literal to match rather than bytes to decompose.  Everything between the matches is tokenized
++        normally - which is why a near-miss like `<|im_star` still costs ordinary tokens.  A match that starts
++        inside one of the `plain` (start, end) spans is left to the text around it (#537).
++        """
++        if pat is None:
++            return self._encode_plain(text)
++        out: list[int] = []
++        pos = 0
++        # Matches arrive in text order. For reusable span sequences, consume each
++        # span once instead of scanning the entire list for every literal match.
++        # Sorting a copy handles unsorted/overlapping input without mutating it.
++        # Other iterables keep the original consumption semantics below.
++        span_sequence = isinstance(plain, (list, tuple)) and bool(plain)
++        if span_sequence:
++            spans = iter(sorted(plain))
++            upcoming = next(spans, None)
++            plain_end = 0
++        for m in pat.finditer(text):
++            start = m.start()
++            if span_sequence:
++                while upcoming is not None and upcoming[0] <= start:
++                    plain_end = max(plain_end, upcoming[1])
++                    upcoming = next(spans, None)
++                if start < plain_end:
++                    continue
++            elif plain and any(a <= start < b for a, b in plain):
++                continue
++            if start > pos:
++                out.extend(self._encode_plain(text[pos:start]))
++            out.append(self.special_tokens[m.group(0)])
++            pos = m.end()
++        if pos < len(text):
++            out.extend(self._encode_plain(text[pos:]))
++        return out
++
++    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
++        """Tokenize `text`.
++
++        `parse_special` controls only the type-3 CONTROL literals such as `<|im_end|>`; the type-4
++        USER_DEFINED ones such as `<think>` are matched either way.  See the note in `__init__`.
++        `plain`: (start, end) spans of `text` that are ordinary text even where they spell a literal - a
++        `</think>` quoted in a message (#537) - and are tokenized with the text around them.
++        """
++        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
++
++    def token_bytes(self, i: int) -> bytes:
++        """The raw bytes of one token (a multi-byte character can be split across tokens)."""
++        cache = self._bytes_cache
++        b = cache.get(i)
++        if b is None:
++            if i < 0 or i >= len(self.tokens):
++                raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
++            raw = bytearray()
++            for ch in self.tokens[i]:
++                v = UNICODE_TO_BYTE.get(ch)
++                if v is None:
++                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
++                raw.append(v)
++            b = cache[i] = bytes(raw)
++        return b
++
++    def decode(self, ids: list[int], errors: str = "replace") -> str:
++        return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
++
++
++# ------------------------------------------------------------------ the pack's tokenizer/ directory
++def extract(gguf_path, out_dir) -> dict:
++    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
++    out = pathlib.Path(out_dir) / "tokenizer"
++    out.mkdir(parents=True, exist_ok=True)
++    tk = Tokenizer.from_gguf(gguf_path)
++    cfg = {
++        "model": "gpt2",
++        "pre": tk.pre,
++        "vocab_size": len(tk.tokens),
++        "n_merges": len(tk.ranks),
++        "special_ids": tk.special_ids,
++        "add_bos_token": False,
++        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
++        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
++        "pre_pattern": QWEN35_PATTERN,
++        "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
++    }
++    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
++    (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
++                                              sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
++    (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
++    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
++    # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)
++    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
++    from gguf_reader import GGUFFile
++    tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
++    if tpl:
++        (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
++    return cfg
++
++
++def main() -> int:
++    import argparse
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--gguf", required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
++    args = ap.parse_args()
++    cfg = extract(args.gguf, args.out)
++    print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
++          % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
++    if args.check:
++        tk = Tokenizer.from_gguf(args.gguf)
++        corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
++                  "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c", "\u0645\u0631\u062d\u0628\u0627",
++                  "\U0001f600\U0001f680\U0001f1fa\U0001f1f8", "e\u0301\u0301 combining", "\x00\x01\x7f control",
++                  "\u00a0non-breaking\u00a0space", "1234567890", "MixedCASE_and-dashes", "\r\n\r\n", "\u2028\u2029",
++                  "x" * 5000]
++        bad = 0
++        for s in corpus:
++            ids = tk.encode(s)
++            back = tk.decode(ids)
++            if back != s:
++                print("  *** ROUND TRIP FAILED *** %r -> %d ids -> %r" % (s[:40], len(ids), back[:40]))
++                bad += 1
++        print("round trip: %d strings, %d failed" % (len(corpus), bad))
++        return 0 if bad == 0 else 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+-- 
+2.56.1
+

@@ -1,0 +1,264 @@
+From 5599f1408ceb46bfe6018b923bc2096bd3f79804 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:17:51 -0700
+Subject: [PATCH 076/118] exl3: native GGUF route slice 2 - the e2e is the
+ acceptance test, artifacts co-located. gguf-e2e.sh run lines carry no
+ --spec/--prefill/--expert-profile (Slice 1's defaults do); trunk/pack/mtp-rt
+ default beside the .gguf in the model dir (STRATA_E2E_ARTIFACTS overrides);
+ MTP arm reuses a co-located mtp-rt; stats greps read stdout.
+ tools/mtp_gguf_to_exl3_mtp_rt.py (untracked, fork-shaped) gains
+ terminal/tools + terminal on sys.path for _paths.py and ref/load.py. Gate
+ gguf-e2e-20261208-221452 on gfx1201 16 GB: base 63.89 tok/s decode / TTFT
+ 1341 ms; MTP arm 105.00 tok/s (+64%) / TTFT 1320 ms; ids identical across all
+ three runs of the day
+
+---
+ .pi/PLAN.md                      |  21 +++
+ .pi/port/gguf-e2e.sh             |  46 +++---
+ tools/mtp_gguf_to_exl3_mtp_rt.py | 233 +++++++++++++++++++++++++++++++
+ 3 files changed, 283 insertions(+), 17 deletions(-)
+ create mode 100644 tools/mtp_gguf_to_exl3_mtp_rt.py
+
+diff --git a/tools/mtp_gguf_to_exl3_mtp_rt.py b/tools/mtp_gguf_to_exl3_mtp_rt.py
+new file mode 100644
+index 000000000..da680300d
+--- /dev/null
++++ b/tools/mtp_gguf_to_exl3_mtp_rt.py
+@@ -0,0 +1,233 @@
++#!/usr/bin/env python3
++"""tools/mtp_gguf_to_exl3_mtp_rt.py - Strata mtp-rt/ from a Qwen4-35B-A3B MTP GGUF.
++
++    python tools/mtp_gguf_to_exl3_mtp_rt.py --gguf FILE.gguf --out DIR [--force]
++
++Writes the four files src/core/mtp.cpp MtpDrafter::load reads (dense.bin, dense.txt, experts.bin,
++draft_vocab.bin), the same layout tools/exl3/mtp_exl3_to_rt.py produces from bundled EXL3 tensors.
++tools/run_exl3.py picks <model-dir>/mtp-rt/ up automatically; point --out at a scratch dir first and
++compare before replacing anything (this tool refuses to overwrite an existing experts.bin without
++--force).
++
++Requirements
++------------
++Source GGUF: a Qwen4-35B-A3B-family MTP block - either a standalone draft GGUF (unsloth's
++mtp-Qwen4-35B-A3B-*.gguf) or a full GGUF with the MTP layer embedded as `blk.40.*` (both work: the
++reader keys on tensor names, and ref/load.py resolves -NNNNN-of-MMMMM shard sets). Any quant mix
++ref/load.py can dequantize (the Q8_0 file is Q8_0 + F32/BF16; Q4_K/Q5_K/Q6_K files work too).
++An incomplete shard set is fine when the given shard holds the whole MTP block (the blk.40.* tensors
++sit together in shard 1 of the vLLm/unsloth UD quants), so extraction proceeds from that one file.
++Environment: numpy, and the vendored llama.cpp gguf-py (added via tools/_paths.add_gguf_py); no GPU.
++
++Mapping (GGUF -> rt entry), verified numerically against the known-good mtp-rt built from the EXL3
++safetensors on 2026-12-08 - every pairing cosine >= 0.77, wrong pairings ~0.0:
++  fc_embedding / fc_hidden      nextn.eh_proj (out,in) split on INPUT columns [:, :H] / [:, H:]
++                                (llama.cpp concats e_norm before h_norm)
++  index_qk_proj                 cat(indexer.q_proj, indexer.k_proj) on rows - q first
++  hc_{attn,ffn}_down_inject     rows [:256] = input_mix down, rows [256:] = block_inject
++  norms                         copied VERBATIM: the GGUF norms already match the engine-known-good
++                                rt (mean diff ~0), so no Gemma "+1" here - unlike mtp_exl3_to_rt.py,
++                                which reads raw HF safetensors and adds 1
++  experts                       per expert: gate/up/down dequantized, Q2_0-requantized with the same
++                                q2_0_blocks() as mtp_exl3_to_rt.py, gate/up rows interleaved (even =
++                                gate), codes plane then fp16-scale plane - blob layout per
++                                include/strata/kernels/cpu/expert.hpp
++
++Dimensions (H, FF, NE) are inferred from the tensors, not config.json. The GGUF's MTP head is a
++later fine-tune than an older safetensors-built rt, so values drift slightly by design; structure
++(names, kinds, shapes, byte sizes) matches exactly - tools/test_mtp_gguf_to_exl3_mtp_rt.py asserts both.
++"""
++from __future__ import annotations
++
++import argparse
++import shutil
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "tools"))
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(ROOT / "tools" / "exl3"))
++# this tree keeps the converter's deps with the Terminal: _paths.py in terminal/tools/, ref/ in terminal/
++sys.path.insert(0, str(ROOT / "terminal" / "tools"))
++sys.path.insert(0, str(ROOT / "terminal"))
++from _paths import add_gguf_py  # noqa: E402
++add_gguf_py()
++from ref.load import Gguf  # noqa: E402
++import mtp_exl3_to_rt as exl3rt  # the quantizers live in tools/exl3/
++
++# (rt name, kind, gguf tensor(s), op) in the oracle dense.txt order - see module docstring for why.
++DENSE = [
++    ("fc_embedding.weight", "q8_0", ("blk.40.nextn.eh_proj.weight",), "eh_first"),
++    ("fc_hidden.weight", "q8_0", ("blk.40.nextn.eh_proj.weight",), "eh_second"),
++    ("hyper_connection_mixer.hc_norm.weight", "f32", ("blk.40.nextn.hc_head_norm.weight",), "norm"),
++    ("hyper_connection_mixer.input_mix_weight_down.weight", "bf16", ("blk.40.nextn.hc_head_down.weight",), "id"),
++    ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", ("blk.40.nextn.hc_head_up.weight",), "id"),
++    ("attn_hyper_connection.block_inject_weight.weight", "bf16", ("blk.40.hc_attn_down_inject.weight",), "inj"),
++    ("attn_hyper_connection.hc_norm.weight", "f32", ("blk.40.hc_attn_norm.weight",), "norm"),
++    ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", ("blk.40.hc_attn_down_inject.weight",), "down"),
++    ("attn_hyper_connection.input_mix_weight_up.weight", "bf16", ("blk.40.hc_attn_up.weight",), "id"),
++    ("mlp.gate.weight", "bf16", ("blk.40.ffn_gate_inp.weight",), "id"),
++    ("mlp.shared_expert.down_proj.weight", "q8_0", ("blk.40.ffn_down_shexp.weight",), "id"),
++    ("mlp.shared_expert.gate_proj.weight", "q8_0", ("blk.40.ffn_gate_shexp.weight",), "id"),
++    ("mlp.shared_expert.up_proj.weight", "q8_0", ("blk.40.ffn_up_shexp.weight",), "id"),
++    ("mlp.shared_expert_gate.weight", "bf16", ("blk.40.ffn_gate_inp_shexp.weight",), "row1"),
++    ("mlp_hyper_connection.block_inject_weight.weight", "bf16", ("blk.40.hc_ffn_down_inject.weight",), "inj"),
++    ("mlp_hyper_connection.hc_norm.weight", "f32", ("blk.40.hc_ffn_norm.weight",), "norm"),
++    ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", ("blk.40.hc_ffn_down_inject.weight",), "down"),
++    ("mlp_hyper_connection.input_mix_weight_up.weight", "bf16", ("blk.40.hc_ffn_up.weight",), "id"),
++    ("self_attn.indexer.index_qk_proj.weight", "q8_0",
++     ("blk.40.indexer.q_proj.weight", "blk.40.indexer.k_proj.weight"), "qk"),
++    ("self_attn.indexer.k_layernorm.weight", "f32", ("blk.40.indexer.k_norm.weight",), "norm"),
++    ("self_attn.indexer.q_layernorm.weight", "f32", ("blk.40.indexer.q_norm.weight",), "norm"),
++    ("self_attn.k_norm.weight", "f32", ("blk.40.attn_k_norm.weight",), "norm"),
++    ("self_attn.k_proj.weight", "q8_0", ("blk.40.attn_k.weight",), "id"),
++    ("self_attn.o_proj.weight", "q8_0", ("blk.40.attn_output.weight",), "id"),
++    ("self_attn.q_norm.weight", "f32", ("blk.40.attn_q_norm.weight",), "norm"),
++    ("self_attn.q_proj.weight", "q8_0", ("blk.40.attn_q.weight",), "id"),
++    ("self_attn.v_proj.weight", "q8_0", ("blk.40.attn_v.weight",), "id"),
++    ("pre_fc_norm_embedding.weight", "f32", ("blk.40.nextn.enorm.weight",), "norm"),
++    ("pre_fc_norm_hidden.weight", "f32", ("blk.40.nextn.hnorm.weight",), "norm"),
++]
++
++MISSING = object()
++
++
++def split_eh_proj(w: np.ndarray):
++    """(fc_embedding, fc_hidden) from the fused eh_proj (out, 2H): e_norm columns first."""
++    half = w.shape[1] // 2
++    return w[:, :half], w[:, half:]
++
++
++def cat_index_qk(q: np.ndarray, k: np.ndarray) -> np.ndarray:
++    return np.concatenate([q, k], axis=0)
++
++
++def split_down_inject(w: np.ndarray):
++    """(input_mix down [256, 8192], block_inject [4, 8192]) from the fused hc_*_down_inject."""
++    return w[: w.shape[0] - 4], w[w.shape[0] - 4:]
++
++
++def norm_f32(w: np.ndarray) -> np.ndarray:
++    """GGUF norms already carry the engine's convention: verbatim, no +1 (see module docstring)."""
++    return np.ascontiguousarray(w.reshape(1, -1), dtype=np.float32)
++
++
++def pack_expert_blob(gate: np.ndarray, up: np.ndarray, down: np.ndarray, H: int, FF: int) -> bytes:
++    """One expert's Q2_0 blob, same layout as mtp_exl3_to_rt.pack_one_expert."""
++    gb = exl3rt.q2_0_blocks(gate).reshape(FF, H // 64, 18)
++    ub = exl3rt.q2_0_blocks(up).reshape(FF, H // 64, 18)
++    inter = np.empty((2 * FF, H // 64, 18), dtype=np.uint8)
++    inter[0::2] = gb
++    inter[1::2] = ub
++    db = exl3rt.q2_0_blocks(down).reshape(H, FF // 64, 18)
++    raw = b"".join([inter[:, :, 2:].tobytes(), db[:, :, 2:].tobytes(),
++                    inter[:, :, :2].tobytes(), db[:, :, :2].tobytes()])
++    assert len(raw) == 3 * (H * FF * 18 // 64)
++    return raw
++
++
++def _apply(op: str, tensors: list[np.ndarray]) -> np.ndarray:
++    w = tensors[0]
++    if op == "eh_first":
++        return split_eh_proj(w)[0]
++    if op == "eh_second":
++        return split_eh_proj(w)[1]
++    if op == "down":
++        return split_down_inject(w)[0]
++    if op == "inj":
++        return split_down_inject(w)[1]
++    if op == "qk":
++        return cat_index_qk(*tensors)
++    if op == "norm":
++        return norm_f32(w)
++    if op == "row1":
++        return np.ascontiguousarray(w.reshape(1, -1))
++    return w  # "id"
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("--gguf", required=True, help="standalone or embedded (blk.40.*) MTP GGUF")
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--force", action="store_true", help="overwrite an existing experts.bin")
++    args = ap.parse_args(argv)
++
++    out_dir = Path(args.out)
++    if (out_dir / "experts.bin").exists() and not args.force:
++        print(f"refusing to overwrite {out_dir}/experts.bin (use --force)", file=sys.stderr)
++        return 1
++    out_dir.mkdir(parents=True, exist_ok=True)
++
++    t0 = time.time()
++    try:
++        g = Gguf(args.gguf)
++    except FileNotFoundError:
++        # incomplete shard set: acceptable when this shard alone carries every blk.40.* tensor
++        g = Gguf([args.gguf])
++    needed = sorted({n for row in DENSE for n in row[2]} |
++                    {"blk.40.ffn_gate_exps.weight", "blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight"})
++    have = {t.name for t in g.g.tensors}
++    missing = [n for n in needed if n not in have]
++    if missing:
++        print(f"{args.gguf}: not a Qwen4-35B-A3B MTP GGUF, missing {missing[:4]}", file=sys.stderr)
++        return 1
++
++    # dims from the tensors: gate/up experts are [H(in), FF(out), NE], attn_q is [H(in), 4H(out)]
++    ge = g.info("blk.40.ffn_gate_exps.weight").shape
++    H, FF, NE = int(ge[0]), int(ge[1]), int(ge[2])
++    if int(g.info("blk.40.attn_q.weight").shape[0]) != H:
++        print(f"attn_q width {g.info('blk.40.attn_q.weight').shape[0]} != expert in-dim {H}", file=sys.stderr)
++        return 1
++
++    cache = {}
++
++    def get(name):
++        if name not in cache:
++            cache[name] = np.asarray(g.tensor(name), dtype=np.float32)
++        return cache[name]
++
++    lines = []
++    off = 0
++    with open(out_dir / "dense.bin", "wb") as df:
++        for short, kind, srcs, op in DENSE:
++            w = _apply(op, [get(n) for n in srcs])
++            rows, cols = w.shape
++            if kind == "q8_0":
++                raw, kind_out = exl3rt.q8_0(w), "q8_0"
++            elif kind == "bf16":
++                raw, kind_out = exl3rt.f32_to_bf16_u16(w).tobytes(), "bf16"
++            else:
++                raw, kind_out = np.ascontiguousarray(w, dtype=np.float32).tobytes(), "f32"
++            pad = (-off) % 256
++            df.write(b"\0" * pad)
++            off += pad
++            df.write(raw)
++            lines.append(f"{short} {kind_out} {rows} {cols} {off} {len(raw)}")
++            off += len(raw)
++    (out_dir / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
++
++    print(f"Packing {NE} MTP experts -> {out_dir} ...", flush=True)
++    with open(out_dir / "experts.bin", "wb") as ef:
++        for e in range(NE):
++            gate = np.asarray(g.expert("blk.40.ffn_gate_exps.weight", e), dtype=np.float32)
++            up = np.asarray(g.expert("blk.40.ffn_up_exps.weight", e), dtype=np.float32)
++            down = np.asarray(g.expert("blk.40.ffn_down_exps.weight", e), dtype=np.float32)
++            ef.write(pack_expert_blob(gate, up, down, H, FF))
++            if (e + 1) % 64 == 0:
++                print(f"  experts {e + 1}/{NE} ({time.time() - t0:.1f}s)", flush=True)
++
++    dv = ROOT / "data/draft_vocab.bin"
++    if dv.is_file() and not (out_dir / "draft_vocab.bin").exists():
++        shutil.copyfile(dv, out_dir / "draft_vocab.bin")
++    g.close()
++    print(f"Done in {time.time() - t0:.1f}s -> experts.bin {NE * 3 * (H * FF * 18 // 64) / 1048576:.1f} MiB, "
++          f"dense.bin {off / 1048576:.1f} MiB")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+\ No newline at end of file
+-- 
+2.56.1
+

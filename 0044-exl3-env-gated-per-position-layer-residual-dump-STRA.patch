@@ -1,0 +1,85 @@
+From 2c4c0c24d9c9bab52038854ced1fa73223be25fa Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:16:00 -0700
+Subject: [PATCH 044/118] exl3: env-gated per-position layer-residual dump
+ (STRATA_LAYER_DUMP) - race isolation diagnostic; default path byte-identical
+
+---
+ engine/src/exl3/run/main.cpp | 42 ++++++++++++++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 5d5be8765..fae933c41 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -246,13 +246,22 @@ int main(int argc, char** argv) {
+         strata::core::TokenGraph* p;
+         ~TokenGraphFree() { strata::core::token_graph_free(*p); }
+     } tgraph_free{&tgraph};
+-    if (!strata::core::session_capture_token(model.wt, g, ss, d_parts, loop_scratch.y_miss,
+-                                             loop_scratch.parts_bytes, tgraph, err, nullptr)) {
+-        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+-        return 1;
++    // --no-capture skips the TOKEN graph; layers then run through session_loop's per-layer graphs with the
++    // CPU expert pool wired in (the fork REFUSES this combination because its no-capture maps to the hookless
++    // session_token - ours maps to session_loop).  --sync-every-layer makes that loop synchronous: the
++    // deterministic arm, and the reference the captured path is measured against.
++    if (!o.no_capture) {
++        if (!strata::core::session_capture_token(model.wt, g, ss, d_parts, loop_scratch.y_miss,
++                                                 loop_scratch.parts_bytes, tgraph, err, nullptr)) {
++            std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++            return 1;
++        }
++        std::fprintf(stderr, "strata-exl3: token graph captured (%lld layers, one launch per token)\n",
++                     (long long) g.n_layers);
++    } else {
++        std::fprintf(stderr, "strata-exl3: --no-capture: session_loop directly%s\n",
++                     o.sync_every_layer ? " (synchronous, one device sync per layer)" : "");
+     }
+-    std::fprintf(stderr, "strata-exl3: token graph captured (%lld layers, one launch per token)\n",
+-                 (long long) g.n_layers);
+ 
+     // The head binds the pack's native output projection.  unload() cudaFree(weights_) unconditionally and
+     // the rows live in the pack's arena, so this head is heap-allocated and never destroyed -
+@@ -334,6 +343,20 @@ int main(int argc, char** argv) {
+     const Clock::time_point t_start = Clock::now();
+     double ttft_ms = 0;
+ 
++
++    // STRATA_LAYER_DUMP=<path>: append each forward pass's per-layer residuals (slot 0 = the input
++    // embedding, slots 1..n_layers = post[layer]); a race-isolation diagnostic that pinpoints the first
++    // diverging layer between two identical runs. Default off -> nullptr -> session_loop copies nothing.
++    std::vector<float> layer_dump;
++    float* dump_ptr = nullptr;
++    std::ofstream dump_file;
++    if (const char* d = std::getenv("STRATA_LAYER_DUMP")) {
++        layer_dump.resize((size_t)(g.n_layers + 1) * (size_t)g.hc * (size_t)g.n_embd);
++        dump_ptr = layer_dump.data();
++        dump_file.open(d, std::ios::binary | std::ios::trunc);
++        std::fprintf(stderr, "strata-exl3: layer dump -> %s (%zu floats per position)\n",
++                     d, layer_dump.size());
++    }
+     for (int64_t pos = 0;; ++pos) {
+         if (pos >= o.max_context) {
+             std::fprintf(stderr, "strata-exl3: ran out of context at position %lld\n", (long long) pos);
+@@ -350,11 +373,16 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+         } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, /*hits=*/nullptr,
+-                                               pool_user, /*overlap=*/true, main_cs, err, /*dump_layers=*/nullptr,
++                                              pool_user, /*overlap=*/!o.sync_every_layer, main_cs, err,
++                                              /*dump_layers=*/dump_ptr,
+                                                &loop_scratch)) {
+             std::fprintf(stderr, "strata-exl3: session_loop: %s\n", err.c_str());
+             return 1;
+         }
++        if (dump_file.is_open() && !tgraph.captured)
++            dump_file.write((const char*)layer_dump.data(),
++                            (std::streamsize)layer_dump.size() * sizeof(float));
++
+         if (!strata::core::lm_head_mix(model.wt, g, ss.block, main_cs, err) ||
+             !head->run(ss.block.mixed, d_logits, main_cs, err)) {
+             std::fprintf(stderr, "strata-exl3: lm_head: %s\n", err.c_str());
+-- 
+2.56.1
+

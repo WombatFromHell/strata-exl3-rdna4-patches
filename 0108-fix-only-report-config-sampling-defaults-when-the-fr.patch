@@ -1,0 +1,30 @@
+From 2a7a56e5e88dd1023c637b9a33cef018ad445982 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:38:43 -0700
+Subject: [PATCH 108/118] fix: only report config sampling defaults when the
+ fragment carries overrides; card detections print their own line
+
+---
+ terminal/serve/server.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index af3a84449..b04f54a7c 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -10144,10 +10144,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+         auto_sampling, auto_src = generation_config_sampling(cfg)
+         sampling_defaults = sampling_defaults_from_config(cfg, auto=auto_sampling)
+-        if sampling_defaults:
++        explicit = cfg.get("sampling") or {}
++        if explicit:
+             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
+             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
+-        explicit = cfg.get("sampling") or {}
+         detected = {k: v for k, v in auto_sampling.items() if k not in explicit}
+         if auto_src and detected:
+             pretty = ", ".join(f"{k}={v}" for k, v in detected.items())
+-- 
+2.56.1
+

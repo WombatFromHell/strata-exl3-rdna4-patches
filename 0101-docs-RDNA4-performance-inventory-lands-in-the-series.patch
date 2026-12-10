@@ -1,0 +1,123 @@
+From b03e2df6e77deee1fedf5acde67559edeb46b4d4 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:49 -0700
+Subject: [PATCH 101/118] docs: RDNA4 performance inventory lands in the series
+ + multi-phase implementation plan split out (.pi/port/IMPL_PLAN.md) -
+ verified bit-exact defaults with per-switch evidence, opt-in options with
+ quality notes (SELECT_WMMA/MMQ_KQ answer-changing), EXL3 tuned-path status;
+ phases 0-4 each gated on a faithfulness checkpoint
+
+---
+ .pi/PLAN.md               | 12 +++++
+ .pi/port/IMPL_PLAN.md     | 80 ++++++++++++++++++++++++++++++++
+ docs/RDNA4_PERFORMANCE.md | 96 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 188 insertions(+)
+ create mode 100644 .pi/port/IMPL_PLAN.md
+ create mode 100644 docs/RDNA4_PERFORMANCE.md
+
+diff --git a/docs/RDNA4_PERFORMANCE.md b/docs/RDNA4_PERFORMANCE.md
+new file mode 100644
+index 000000000..5f6876587
+--- /dev/null
++++ b/docs/RDNA4_PERFORMANCE.md
+@@ -0,0 +1,96 @@
++# RDNA4 (gfx12) performance defaults and options
++
++What this series changes about speed on RDNA4 cards (R9700, RX 9070 XT / gfx1201), across the three
++serve paths: native `.strata` packs, GGUF (the Hy4-Flash engine and the Qwen4 `q4_lite` build), and
++EXL3 turboderp packs through `strata-exl3`.
++
++Every number below is inherited from the fork's and upstream's measurement records (the comments in
++`arch_defaults.cpp` and `gfx12_extra.hpp`, which cite notes-148-amd.md, notes-153-igpu.md,
++STRIX-Q-RESULTS.md, and fork commits such as `b84fe266c`). This series adds no new measurements yet;
++the EXL3 re-baseline after the wiring in §3 lands is the first one it will add. Hardware for each
++number is stated where the record states it.
++
++Other architecture tables (gfx1100 RX 7900 XTX, gfx1151 Windows, Radeon 780M iGPU) live in
++`arch_defaults.cpp` and are untouched by this series.
++
++## 1. Applied by default, bit-exact
++
++The gfx12 table in `arch_defaults.cpp:45-63`, applied at serve startup on RDNA4. These cover the
++native and GGUF paths — including the Qwen4 `q4_lite` GGUF build and the embedded Hy4-Flash engine —
++automatically. The EXL3 path does not get them yet (§3).
++
++| Switch | Value | What it does | Evidence (as recorded) |
++|---|---|---|---|
++| `STRATA_GDN_HEAD` | 1 | GDN head fusion, prompt half | "#1478 reported exact on R9700", re-checked; gfx1151 prompt-half table |
++| `STRATA_GDN_PP` | 2 | GDN prompt path | same record |
++| `STRATA_GDN_CONVL2` | 1 | GDN conv layer 2 | same record |
++| `STRATA_GDN_NOY` | 1 | GDN no-Y variant | same record |
++| `STRATA_CVEC_FUSE` | 1 | c-vector fusion | same record |
++| `STRATA_ATTN_LANECELL` | 1 | attention lane cells, decode | "bit-identical on the R9700 measurement" |
++| `STRATA_ATTN_MERGE_V2` | 1 | attention merge v2 | same |
++| `STRATA_TSUM` | 1 | token sum | same |
++| `STRATA_EXPDEC` | 1 | decode experts | same |
++| `STRATA_SMALL_UNR` | 3 | constant-trip loads (AMD-Q p620, R9700, IQ3_S) | "same arithmetic in the same order (kernel hashes equal)" |
++| `STRATA_GR_Q32_G` | 2 | router-shaped bf16 read | same |
++| `STRATA_GR_Q8_PFS` | 1 | Q8 hyper-connection read ordering | same |
++
++Off switches, all documented in the source: `STRATA_GFX12_DEFAULTS=0`, `STRATA_DEFAULTS=026` (the
++v0.2.6 prompt-half-only table), and a variable the user sets is never overridden.
++
++## 2. Opt-in options (never auto-applied by this series)
++
++Each of these can be dropped alone; that is why they live apart from the default table.
++
++- **`STRATA_HEAD_MIX_MULTI=1`** — exact, bit for bit the same answers (gfx12_extra.hpp:5-10). The
++  final hyper-connection mixer fused into one `fused_gr_read_multi`. R9700 (p620, IQ3_S, serve,
++  interleaved pairs): json_extract +0.82% (6/8 pairs), agent +0.63% (6/8), code_py -0.96% (3/8; that
++  prompt's own A/A noise band is ±3.5% a pair); greedy ids identical in 16/16 and 15/16 request sets.
++- **`STRATA_SELECT_WMMA=1` + `STRATA_SELECT_ALT_MIN_TOKENS=28672`** — the matrix-core QSA block
++  scorer for chunks whose context is at least 28,672 tokens. Below the floor it is bit-identical to
++  the warp kernel (first-token KL 0.00000 on twelve 8K-24K prompts). Above it the values move:
++  first-token KL mean 0.0018, max 0.0055, top-1 preserved 7/7, needle recall 25/25 at 8K..96K × 5
++  depths. Speed with the floor (R9700, prompt tok/s vs unset): 32K +1.83% (3/3), 98K +5.74% (3/3,
++  steady). Because long-context answers are not bit-identical, this series keeps it opt-in and
++  excludes it from the EXL3 auto-set (§3). Without the floor the speed is larger (32K +4.5..6.0%,
++  98K +6.9..7.3%) but values change from 8K up — not recommended under any policy this series uses.
++- **`STRATA_MMQ_KQ=1`** (Linux only) — K-quant experts of UD-Q4/Q5/Q6_K_XL GGUF packs run their
++  prompt products on llama.cpp's MMQ kernels instead of dequantize-to-FP16 + hipBLASLt. R9700
++  (UD-Q4_K_XL, serve): prompt 4K +10.3%, 8K +14.3%, 32K +16.8%; first-token KL against the FP16 path
++  0.031 (top-1 23/24). Changes answers → opt-in. A pack without K-quant experts (IQ3_S, IQ3_XXS
++  GSQ-RCO) never reads the variable, so it is inert there.
++- **Padded GEMM row strides + hipBLASLt tuning tables** — `STRATA_PF_GEMM` / `STRATA_PF_PAD` with
++  the in-tree `gfx1201-hipblaslt-100202.txt` / `-100500.txt`. Whether the table actually loads at
++  deployment on a given runtime is an open verification item (§4), not a claim.
++
++## 3. EXL3 (turboderp) tuned path — present in-tree, wiring pending
++
++State of this series today: `strata-exl3` serves through the generic dispatch. The tuned RDNA set
++exists in-tree (`apply_exl3_fast_defaults` in `exl3_flags.hpp`, byte-identical to the fork's copy) but
++has no caller — nothing applies it at startup.
++
++The planned wiring (phase 1 of the port's multi-phase implementation plan, tracked with the series):
++
++- detect RDNA3/RDNA4 from device properties at startup (the fork's template,
++  `fork_generate.cpp:3160-3185`);
++- apply the fast-defaults set (~20 knobs, serial-prefill and decode) and print the applied switches;
++- default `STRATA_KV_PREFETCH=1` and `STRATA_KV_HOST_DMA=1` when RAM KV streaming is active
++  (`kv_mode == 1`), as fork `b84fe266c` does — that commit hides 524K-token streamed prefill
++  kv_stage overhead from 6,161 ms to 3 ms (RX 7900 XTX); transfer scheduling only, arithmetic
++  untouched;
++- keep `STRATA_SELECT_WMMA` out of the auto-set per §2.
++
++Exactness basis for the set: `STRATA_EXL3_RDNA=1` keeps decode_mul1's exact fp32 arithmetic
++(bit-identical to the scalar path, exl3.cu:1031); the remaining knobs carry the fork's measured
++record. Historical strata-exl3 figures in this series measured the generic dispatch; they get
++re-baselined on gfx1201 hardware once the wiring lands — that re-baseline is the gate.
++
++## 4. Open verification items (tracked, not claimed)
++
++- The gfx1201 hipBLASLt tuning-table load at deployment (§2 last bullet): which table loads beside
++  the engine and at which runtime version. Verification slice; zero code unless a mismatch shows.
++- PLE SSD keep-alive into the exl3 open (~2 lines).
++- MTP draft-confidence truncation (upstream exllamav3 `draft_confidence.py` pattern): exact by
++  construction — the verifier decides every token — phase 4 of the implementation plan.
++
++Attribution: all measurements above come from the fork's and upstream's records on R9700, RX 9070 XT
++and RX 7900 XTX hardware, cited to their source files and commits. None were produced by this series.
+\ No newline at end of file
+-- 
+2.56.1
+

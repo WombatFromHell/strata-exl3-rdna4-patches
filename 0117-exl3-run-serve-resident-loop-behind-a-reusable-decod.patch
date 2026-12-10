@@ -1,0 +1,1037 @@
+From 1d354b819f0ba9a9be6322c330c7d3cdab326859 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:19:14 -0700
+Subject: [PATCH 117/118] exl3 run: --serve resident loop behind a reusable
+ decode path (A2a)
+
+The one-shot decode loop becomes run_once(should_stop, on_token): the single-shot
+path keeps its exact output, every GEN request runs through the same lambda.
+serve_loop() speaks server.py's wire contract (READY <ctx> stop, T/DONE/ERR,
+STOP cancels between positions, QUIT waits for the in-flight DONE then exits).
+CPU unit gate: exl3_serve_test drives the whole loop against a fake generator.
+---
+ engine/cmake/exl3.cmake            |   9 +-
+ engine/src/exl3/run/main.cpp       | 378 ++++++++++++++++++-----------
+ engine/src/exl3/run/options.cpp    |   2 +
+ engine/src/exl3/run/options.hpp    |   3 +-
+ engine/src/exl3/run/serve.cpp      | 191 +++++++++++++++
+ engine/src/exl3/run/serve.hpp      |  64 +++++
+ engine/src/exl3/run/serve_test.cpp | 197 +++++++++++++++
+ 7 files changed, 699 insertions(+), 145 deletions(-)
+ create mode 100644 engine/src/exl3/run/serve.cpp
+ create mode 100644 engine/src/exl3/run/serve.hpp
+ create mode 100644 engine/src/exl3/run/serve_test.cpp
+
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+index 45ea0ca81..8f19e168e 100644
+--- a/engine/cmake/exl3.cmake
++++ b/engine/cmake/exl3.cmake
+@@ -9,7 +9,8 @@
+ add_executable(strata-exl3 src/exl3/run/main.cpp src/exl3/run/options.cpp src/exl3/run/loader.cpp
+                            src/kernels/cpu/exl3.cpp   # exl3_pack.cpp's CPU fallback path (:266)
+                            src/kernels/cpu/exl3_moe.cpp   # 2.1d-1: Exl3CpuMoe - the drive code's CPU tier
+-                           src/exl3/run/drive.cpp)        # 2.1d-2: EXL3 expert-dispatch drive (fork L1104-1814)
++                           src/exl3/run/drive.cpp        # 2.1d-2: EXL3 expert-dispatch drive (fork L1104-1814)
++                           src/exl3/run/serve.cpp)       # A2a: the resident --serve loop (pure C++, no CUDA)
+ target_include_directories(strata-exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ # STRATA_EXL3 marks every TU sharing the EXL3-extended core types (WeightRef.exl3, WeightTable::set/finish -
+ # guarded additive seams in include/strata/core/weights.hpp). The default build never defines it and sees the
+@@ -167,6 +168,12 @@ if(STRATA_BUILD_TESTS)
+   target_include_directories(exl3_options_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   add_test(NAME exl3_options_test COMMAND exl3_options_test)
+ 
++  # A2a gate: the resident serve loop's protocol contract (READY/GEN/T/DONE, STOP/QUIT), driven by a
++  # fake generator over open_memstream - no card, no model. serve.cpp is pure C++, so this links clean.
++  add_executable(exl3_serve_test src/exl3/run/serve_test.cpp src/exl3/run/serve.cpp)
++  target_include_directories(exl3_serve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  add_test(NAME exl3_serve_test COMMAND exl3_serve_test)
++
+   # 2.1d-4b: PleTable::open_exl3 against the numpy n-gram codec - the fork's registration (CMakeLists.txt
+   # L1720-1729) with the repo-root tools/ path adaptation.  ngram.cpp rides in strata_kernels, which this
+   # EXL3 build compiles WITH the macro (source-file property above), so open_exl3 is in that one copy.
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 60694ceb3..e99383f84 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -18,11 +18,13 @@
+ #include "strata/kernels/ngram.hpp"
+ #include <cmath>
+ #include "drive.hpp"
++#include "serve.hpp"
+ #include "strata/artifact/exl3_model.hpp"
+ #include <algorithm>
+ #include <cstdlib>
+ #include <memory>
+ #include <fstream>
++#include <functional>
+ 
+ namespace {
+ 
+@@ -30,7 +32,7 @@ void printUsage() {
+     std::fputs(
+         "strata-exl3 - Qwen EXL3 safetensors trellis engine (slice 2.1b: options)\n"
+         "\n"
+-        "usage: strata-exl3 --exl3 DIR [options] (--tokens 1,2,3 | --tokens-file PATH)\n"
++        "usage: strata-exl3 --exl3 DIR [options] (--tokens 1,2,3 | --tokens-file PATH | --serve)\n"
+         "\n"
+         "model:    --exl3 DIR (required)   --ple-exl3 FILE   --ple-io direct|mmap|ram\n"
+         "memory:   --expert-cache auto|MiB --vram-reserve-mib N --kv fp16|int8 [--kv-resident N]\n"
+@@ -39,7 +41,8 @@ void printUsage() {
+         "draft:    --mtp DIR --spec N [--spec-min-p P] --stop-eos      (MTP run path: slice 2.2)\n"
+         "peer:     --peer-device N --peer-p2p off|auto|on --peer-prefill-pipe\n"
+         "          --peer-reserve-mib N --peer-slots N                (peer tiers: Phase 3)\n"
+-        "sampling: --greedy --seed N --temperature F --top-p F --top-k N --max-new N\n",
++        "sampling: --greedy --seed N --temperature F --top-p F --top-k N --max-new N\n"
++        "serve:    --serve (resident engine: GEN lines on stdin, T/DONE out; one slot, STOP/QUIT)\n",
+         stdout);
+ }
+ 
+@@ -189,15 +192,16 @@ int main(int argc, char** argv) {
+     // shape).  PLE stays OFF here - upstream's own --no-ple diagnostic mode; 2.1d-4b wires the EXL3
+     // n-gram table.  Single GPU: hi0 = -1, no layer split, no prefill component (prompt positions run
+     // one token at a time through the same loop - teacher forcing, fork L16527 comment).
+-    if (o.tokens.empty()) {
+-        std::fprintf(stderr, "strata-exl3: --tokens is required (this build has no tokenizer; it consumes token ids)\n");
+-        return 2;
+-    }
+-    const int64_t n_prompt = (int64_t) o.tokens.size();
+-    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
+-        n_prompt > (int64_t) (o.max_context - o.max_new)) {
+-        std::fprintf(stderr, "strata-exl3: positive --max-new/--max-context must fit the prompt and generation\n");
+-        return 2;
++    if (!o.serve) {
++        if (o.tokens.empty()) {
++            std::fprintf(stderr, "strata-exl3: --tokens is required (this build has no tokenizer; it consumes token ids)\n");
++            return 2;
++        }
++        if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
++            (int64_t) o.tokens.size() > (int64_t) (o.max_context - o.max_new)) {
++            std::fprintf(stderr, "strata-exl3: positive --max-new/--max-context must fit the prompt and generation\n");
++            return 2;
++        }
+     }
+ 
+     strata::core::SessionState ss;
+@@ -376,9 +380,12 @@ int main(int argc, char** argv) {
+     float* d_logits = nullptr;
+     float* d_emb = nullptr;
+     int* d_next = nullptr;
++    int* pen_dev = nullptr;   // the serve GEN keys' penalty history window (see run_once)
+     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess ||
+         cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess ||
+-        cudaMalloc(&d_next, sizeof(int)) != cudaSuccess) {
++        cudaMalloc(&d_next, sizeof(int)) != cudaSuccess ||
++        // shortcut: fixed 8192-int penalty window; a GEN key's penalty_last_n is clamped to it (server sends 64).
++        cudaMalloc(&pen_dev, 8192 * sizeof(int)) != cudaSuccess) {
+         std::fprintf(stderr, "strata-exl3: the logits/embedding/sampler buffers failed\n");
+         return 1;
+     }
+@@ -417,7 +424,9 @@ int main(int argc, char** argv) {
+     }
+ 
+     // R is both input and output: the new token's embedding replaces the old residual (pos 0 = session_zero).
+-    auto put_input = [&](int64_t t, int64_t pos) -> bool {
++    // `why` carries the failure reason to the caller instead of printing here: the one-shot path and
++    // the serve loop each report it in their own voice (stderr line vs an ERR protocol line).
++    auto put_input = [&](int64_t t, int64_t pos, std::string& why) -> bool {
+         // Fork's EXL3 branch (its layer.cpp embed_row): token_embd is BF16 in this pack, not an S2/S4/S8
+         // table.  WIP's layer.cpp is shared with upstream `strata` and cannot see the strata-exl3-kernels
+         // symbols, so per the seam design the gather lives on THIS target side - same behavior for EXL3 packs.
+@@ -425,14 +434,14 @@ int main(int argc, char** argv) {
+         if (emb != nullptr && (emb->kind == strata::core::WeightKind::Bf16InF32 ||
+                                emb->kind == strata::core::WeightKind::F16InF32)) {
+             if (emb->data == nullptr || d_emb == nullptr || emb->ne0 <= 0 || t < 0 || t >= emb->ne1) {
+-                std::fprintf(stderr, "strata-exl3: embed_row: invalid EXL3 embedding pointer or token\n");
++                why = "embed_row: invalid EXL3 embedding pointer or token";
+                 return false;
+             }
+             const uint16_t* row = (const uint16_t*) emb->data + (size_t) t * (size_t) emb->ne0;
+             strata::kernels::exl3_embed_gather(row, emb->ne0, emb->kind == strata::core::WeightKind::Bf16InF32,
+                                                d_emb, main_cs);
+         } else if (!strata::core::embed_row(model.wt, g, t, d_emb, main_cs, err)) {
+-            std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++            why = err;
+             return false;
+         }
+         if (pos == 0) {
+@@ -441,151 +450,236 @@ int main(int argc, char** argv) {
+             for (int64_t c = 0; c < g.hc; ++c)
+                 if (cudaMemcpyAsync(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4,
+                                     cudaMemcpyDeviceToDevice, (cudaStream_t) main_cs) != cudaSuccess) {
+-                    std::fprintf(stderr, "strata-exl3: the residual broadcast failed\n");
++                    why = "the residual broadcast failed";
+                     return false;
+                 }
+         }
+         return cudaDeviceSynchronize() == cudaSuccess;
+     };
+-
+-    std::vector<int64_t> produced;
+-    int64_t tok = o.tokens[0];
+-
+-    // PLE prefetch: issue position 0's rows now so the table reads overlap everything between here and
+-    // the first finish.  From then on each iteration issues the NEXT position's rows at its tail.
+-    if (ss.ple.ready()) {
+-        ss.ple_token = (int32_t) tok;
+-        if (!strata::core::ple_issue_token(ss.ple, err)) {
+-            std::fprintf(stderr, "strata-exl3: ple_issue_token: %s\n", err.c_str());
+-            return 1;
+-        }
+-    }
+-    const Clock::time_point t_start = Clock::now();
+-    double ttft_ms = 0;
+-
+-
+-    // STRATA_LAYER_DUMP=<path>: append each forward pass's per-layer residuals (slot 0 = the input
+-    // embedding, slots 1..n_layers = post[layer]); a race-isolation diagnostic that pinpoints the first
+-    // diverging layer between two identical runs. Default off -> nullptr -> session_loop copies nothing.
+-    std::vector<float> layer_dump;
+-    float* dump_ptr = nullptr;
+-    std::ofstream dump_file;
+-    if (const char* d = std::getenv("STRATA_LAYER_DUMP")) {
+-        layer_dump.resize((size_t)(g.n_layers + 1) * (size_t)g.hc * (size_t)g.n_embd);
+-        dump_ptr = layer_dump.data();
+-        dump_file.open(d, std::ios::binary | std::ios::trunc);
+-        std::fprintf(stderr, "strata-exl3: layer dump -> %s (%zu floats per position)\n",
+-                     d, layer_dump.size());
+-    }
+-    for (int64_t pos = 0;; ++pos) {
+-        if (pos >= o.max_context) {
+-            std::fprintf(stderr, "strata-exl3: ran out of context at position %lld\n", (long long) pos);
+-            return 2;
+-        }
+-        if (!put_input(tok, pos)) return 1;
+-        // PLE: this position's rows were issued at the previous iteration's tail (or before the loop);
+-        // finish waits for them and queues the upload on main_cs, ordered before this position's
+-        // layers.  The issue/finish split is what lets the reads overlap host work.
+-        if (ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, main_cs, err)) {
+-            std::fprintf(stderr, "strata-exl3: ple_finish_token: %s\n", err.c_str());
+-            return 1;
+-        }
+-        drive.cur_layer = 0;   // the pool callback increments per layer; it MUST restart at 0 every token
+-        err.clear();
+-        strata::core::doorbell_reset(db);
+-        if (tgraph.captured) {
+-            if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
+-                                                 loop_scratch.y_miss, main_cs, err)) {
+-                std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
+-                return 1;
++    // ---- A2a: ONE generation against the resident session.  The single-shot path and every serve
++    // request run through this lambda: should_stop() is how STOP/QUIT interrupt between positions,
++    // on_token(id) streams each drawn token the moment it exists (T lines must not batch).
++    auto run_once = [&](const std::vector<int64_t>& tokens, int64_t max_new_gen,
++                        const strata::kernels::SamplerParams& sp_base,
++                        const std::function<bool()>& should_stop,
++                        const std::function<void(int64_t)>& on_token) -> strata::exl3::run::ServeOutcome {
++        using Outcome = strata::exl3::run::ServeOutcome;
++        Outcome out;
++        const int64_t n_prompt = (int64_t) tokens.size();
++        std::vector<int64_t> produced;
++        int64_t tok = tokens[0];
++
++        // PLE prefetch: issue position 0's rows now so the table reads overlap everything between here and
++        // the first finish.  From then on each iteration issues the NEXT position's rows at its tail.
++        if (ss.ple.ready()) {
++            ss.ple_token = (int32_t) tok;
++            if (!strata::core::ple_issue_token(ss.ple, err)) {
++                out.err = "ple_issue_token: " + err;
++                return out;
+             }
+-        } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, /*hits=*/nullptr,
+-                                              pool_user, /*overlap=*/!o.sync_every_layer, main_cs, err,
+-                                              /*dump_layers=*/dump_ptr,
+-                                               &loop_scratch)) {
+-            std::fprintf(stderr, "strata-exl3: session_loop: %s\n", err.c_str());
+-            return 1;
+-        }
+-        if (dump_file.is_open() && !tgraph.captured)
+-            dump_file.write((const char*)layer_dump.data(),
+-                            (std::streamsize)layer_dump.size() * sizeof(float));
+-
+-        if (!strata::core::lm_head_mix(model.wt, g, ss.block, main_cs, err) ||
+-            !head->run(ss.block.mixed, d_logits, main_cs, err)) {
+-            std::fprintf(stderr, "strata-exl3: lm_head: %s\n", err.c_str());
+-            return 1;
+-        }
+-        // A sticky async fault surfaces at the next synchronising call; checkpoint here so it reports HERE.
+-        if (cudaDeviceSynchronize() != cudaSuccess) {
+-            std::fprintf(stderr, "strata-exl3: the device faulted in lm_head at position %lld: %s\n",
+-                         (long long) pos, cudaGetErrorString(cudaGetLastError()));
+-            return 1;
+-        }
+-        if (cudaMemcpyAsync(logits.data(), d_logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost,
+-                            (cudaStream_t) main_cs) != cudaSuccess ||
+-            cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+-            std::fprintf(stderr, "strata-exl3: reading the logits back failed\n");
+-            return 1;
+-        }
+-        int bad = 0;
+-        for (float v : logits) if (!std::isfinite(v)) ++bad;
+-        if (bad != 0) {
+-            std::fprintf(stderr, "strata-exl3: %d of %lld logits are not finite at position %lld\n", bad,
+-                         (long long) n_vocab, (long long) pos);
+-            return 1;
+-        }
+-        if (logits_dump.is_open()) {
+-            logits_dump.write((const char*)logits.data(), (std::streamsize)n_vocab * sizeof(float));
+-            ++logits_rows;
+         }
+-        int next = 0;
+-        // The draw is Philox(seed, position): a seed gives the same text whether a token comes from this
+-        // path or from a verify window at the same position.
+-        sp.counter = (uint64_t) pos;
+-        strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, main_cs);
+-        if (cudaMemcpyAsync(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost,
+-                            (cudaStream_t) main_cs) != cudaSuccess ||
+-            cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+-            std::fprintf(stderr, "strata-exl3: reading the sampled token back failed: %s\n",
+-                         cudaGetErrorString(cudaGetLastError()));
+-            return 1;
++        const Clock::time_point t_start = Clock::now();
++        double ttft_ms = 0;
++
++        // Penalty history (the sampler chain's stage one): the serve GEN keys can enable penalties;
++        // the one-shot path never does (its SamplerParams keep them off), so it passes nullptr/0 as before.
++        const bool pen_on = sp_base.penalty_last_n > 0 &&
++                            (sp_base.penalty_repeat != 1.0f || sp_base.penalty_freq != 0.0f ||
++                             sp_base.penalty_present != 0.0f);
++        std::vector<int32_t> hist;
++        if (pen_on) {
++            hist.reserve((size_t) tokens.size() + (size_t) max_new_gen);
++            for (const int64_t id : tokens) hist.push_back((int32_t) id);
+         }
+-        if (next < 0 || next >= n_vocab) {
+-            std::fprintf(stderr, "strata-exl3: the sampler returned %d, outside 0..%lld\n", (long long) (n_vocab - 1));
+-            return 1;
++
++        // STRATA_LAYER_DUMP=<path>: append each forward pass's per-layer residuals (slot 0 = the input
++        // embedding, slots 1..n_layers = post[layer]); a race-isolation diagnostic that pinpoints the first
++        // diverging layer between two identical runs. Default off -> nullptr -> session_loop copies nothing.
++        std::vector<float> layer_dump;
++        float* dump_ptr = nullptr;
++        std::ofstream dump_file;
++        if (const char* d = std::getenv("STRATA_LAYER_DUMP")) {
++            layer_dump.resize((size_t)(g.n_layers + 1) * (size_t)g.hc * (size_t)g.n_embd);
++            dump_ptr = layer_dump.data();
++            dump_file.open(d, std::ios::binary | std::ios::trunc);
++            std::fprintf(stderr, "strata-exl3: layer dump -> %s (%zu floats per position)\n",
++                         d, layer_dump.size());
+         }
+-        // THE PREDICTION AT THE LAST PROMPT POSITION IS THE FIRST GENERATED TOKEN.
+-        if (pos == n_prompt - 1)
+-            ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+-        if (pos >= n_prompt - 1) produced.push_back(next);
+-        if ((int64_t) produced.size() >= o.max_new) break;
+-        if (o.stop_eos && pos >= n_prompt - 1 &&
+-            std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
+-        // Teacher forcing while the prompt lasts: the next input is the prompt's own token, not the guess.
+-        ss.ple_prev[0] = ss.ple_prev[1];   // OLDEST FIRST; -1 entries are the sequence boundary ngram_rows treats as EOS
+-        ss.ple_prev[1] = (int32_t) tok;
+-        tok = (pos + 1 < n_prompt) ? o.tokens[(size_t) (pos + 1)] : next;
+-
+-        // PLE prefetch: issue the next position's rows here; the next iteration's finish waits for them.
+-        // The max-new/EOS breaks happen above, so a position that never runs is never issued.
+-        if (ss.ple.ready()) {
+-            ss.ple_token = (int32_t) tok;
+-            if (!strata::core::ple_issue_token(ss.ple, err)) {
+-                std::fprintf(stderr, "strata-exl3: ple_issue_token: %s\n", err.c_str());
+-                return 1;
++
++        for (int64_t pos = 0;; ++pos) {
++            if (should_stop()) { out.finish = "cancel"; break; }
++            if (pos >= o.max_context) {
++                char buf[128];
++                std::snprintf(buf, sizeof buf, "ran out of context at position %lld", (long long) pos);
++                out.err = buf;
++                out.fail_rc = 2;
++                return out;
++            }
++            if (!put_input(tok, pos, out.err)) return out;
++            // PLE: this position's rows were issued at the previous iteration's tail (or before the loop);
++            // finish waits for them and queues the upload on main_cs, ordered before this position's
++            // layers.  The issue/finish split is what lets the reads overlap host work.
++            if (ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, main_cs, err)) {
++                out.err = "ple_finish_token: " + err;
++                return out;
++            }
++            drive.cur_layer = 0;   // the pool callback increments per layer; it MUST restart at 0 every token
++            err.clear();
++            strata::core::doorbell_reset(db);
++            if (tgraph.captured) {
++                if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
++                                                     loop_scratch.y_miss, main_cs, err)) {
++                    out.err = err;
++                    return out;
++                }
++            } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, /*hits=*/nullptr,
++                                                   pool_user, /*overlap=*/!o.sync_every_layer, main_cs, err,
++                                                   /*dump_layers=*/dump_ptr,
++                                                    &loop_scratch)) {
++                out.err = "session_loop: " + err;
++                return out;
++            }
++            if (dump_file.is_open() && !tgraph.captured)
++                dump_file.write((const char*)layer_dump.data(),
++                                (std::streamsize)layer_dump.size() * sizeof(float));
++
++            if (!strata::core::lm_head_mix(model.wt, g, ss.block, main_cs, err) ||
++                !head->run(ss.block.mixed, d_logits, main_cs, err)) {
++                out.err = "lm_head: " + err;
++                return out;
++            }
++            // A sticky async fault surfaces at the next synchronising call; checkpoint here so it reports HERE.
++            if (cudaDeviceSynchronize() != cudaSuccess) {
++                char buf[256];
++                std::snprintf(buf, sizeof buf, "the device faulted in lm_head at position %lld: %s",
++                              (long long) pos, cudaGetErrorString(cudaGetLastError()));
++                out.err = buf;
++                return out;
++            }
++            if (cudaMemcpyAsync(logits.data(), d_logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost,
++                                (cudaStream_t) main_cs) != cudaSuccess ||
++                cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
++                out.err = "reading the logits back failed";
++                return out;
++            }
++            int bad = 0;
++            for (float v : logits) if (!std::isfinite(v)) ++bad;
++            if (bad != 0) {
++                char buf[192];
++                std::snprintf(buf, sizeof buf, "%d of %lld logits are not finite at position %lld", bad,
++                              (long long) n_vocab, (long long) pos);
++                out.err = buf;
++                return out;
++            }
++            if (logits_dump.is_open()) {
++                logits_dump.write((const char*)logits.data(), (std::streamsize)n_vocab * sizeof(float));
++                ++logits_rows;
++            }
++            int next = 0;
++            // The draw is Philox(seed, position): a seed gives the same text whether a token comes from this
++            // path or from a verify window at the same position.
++            strata::kernels::SamplerParams sp = sp_base;
++            sp.counter = (uint64_t) pos;
++            const int* pen_hist = nullptr;
++            int pen_len = 0;
++            if (pen_on) {
++                pen_len = (int) std::min<std::size_t>({hist.size(), (std::size_t) std::max(0, sp.penalty_last_n), 8192u});
++                if (cudaMemcpyAsync(pen_dev, hist.data() + hist.size() - (std::size_t) pen_len,
++                                    (std::size_t) pen_len * sizeof(int), cudaMemcpyHostToDevice,
++                                    (cudaStream_t) main_cs) != cudaSuccess) {
++                    out.err = "the penalty history upload failed";
++                    return out;
++                }
++                pen_hist = pen_dev;
++            }
++            strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, pen_hist, pen_len, sp, d_next, main_cs);
++            if (cudaMemcpyAsync(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost,
++                                (cudaStream_t) main_cs) != cudaSuccess ||
++                cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
++                char buf[192];
++                std::snprintf(buf, sizeof buf, "reading the sampled token back failed: %s",
++                              cudaGetErrorString(cudaGetLastError()));
++                out.err = buf;
++                return out;
++            }
++            if (next < 0 || next >= n_vocab) {
++                char buf[128];
++                std::snprintf(buf, sizeof buf, "the sampler returned %d, outside 0..%lld", next,
++                              (long long) (n_vocab - 1));
++                out.err = buf;
++                return out;
++            }
++            // THE PREDICTION AT THE LAST PROMPT POSITION IS THE FIRST GENERATED TOKEN.
++            if (pos == n_prompt - 1)
++                ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
++            if (pos >= n_prompt - 1) {
++                produced.push_back(next);
++                on_token(next);
++                if (pen_on) hist.push_back((int32_t) next);
++            }
++            if ((int64_t) produced.size() >= max_new_gen) break;
++            if (o.stop_eos && pos >= n_prompt - 1 &&
++                std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) {
++                out.finish = "stop";
++                break;
++            }
++            // Teacher forcing while the prompt lasts: the next input is the prompt's own token, not the guess.
++            ss.ple_prev[0] = ss.ple_prev[1];   // OLDEST FIRST; -1 entries are the sequence boundary ngram_rows treats as EOS
++            ss.ple_prev[1] = (int32_t) tok;
++            tok = (pos + 1 < n_prompt) ? tokens[(size_t) (pos + 1)] : next;
++
++            // PLE prefetch: issue the next position's rows here; the next iteration's finish waits for them.
++            // The max-new/EOS breaks happen above, so a position that never runs is never issued.
++            if (ss.ple.ready()) {
++                ss.ple_token = (int32_t) tok;
++                if (!strata::core::ple_issue_token(ss.ple, err)) {
++                    out.err = "ple_issue_token: " + err;
++                    return out;
++                }
+             }
+         }
++        const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
++        out.ok = true;
++        out.produced = std::move(produced);
++        out.ttft_ms = ttft_ms;
++        // The first token's latency is the prompt phase; everything after it is decode (hy4's split).
++        out.prompt_ms = produced.empty() ? total_ms : ttft_ms;
++        out.decode_ms = total_ms - out.prompt_ms;
++        return out;
++    };
++
++    if (o.serve) {
++        strata::exl3::run::ServeEnv env;
++        env.max_context = o.max_context;
++        env.vocab = n_vocab;
++        env.defaults = sp;
++        env.generate = [&](const strata::exl3::run::ServeRequest& req, const std::function<bool()>& should_stop,
++                           const std::function<void(int64_t)>& emit) {
++            return run_once(req.ids, req.max_new, req.sp, should_stop, emit);
++        };
++        std::fprintf(stderr, "strata-exl3: resident serve (max_context %lld, vocab %lld)\n",
++                     (long long) o.max_context, (long long) n_vocab);
++        const int serve_rc = strata::exl3::run::serve_loop(env);
++        strata::core::doorbell_free(db);
++        return serve_rc;
+     }
+ 
+-    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
++    // The one-shot path: the same run_once, with no interrupts and a collector instead of a streamer.
++    const strata::exl3::run::ServeOutcome out =
++        run_once(o.tokens, o.max_new, sp, [] { return false; }, [](int64_t) {});
++    if (!out.ok) {
++        std::fprintf(stderr, "strata-exl3: %s\n", out.err.c_str());
++        return out.fail_rc;
++    }
++    const double total_ms = out.prompt_ms + out.decode_ms;
+     // parity.py's ids_of() convention: one "key:" line on stdout - machine-readable AND the visible demo.
+     std::fputs("tokens:", stdout);
+-    for (const int64_t id : produced) std::printf(" %lld", (long long) id);
++    for (const int64_t id : out.produced) std::printf(" %lld", (long long) id);
+     std::fputs("\n", stdout);
+     std::fprintf(stderr,
+                  "strata-exl3: generated %zu tokens (prompt %lld) in %.0f ms; ttft %.0f ms; %.1f tok/s end-to-end\n",
+-                 produced.size(), (long long) n_prompt, total_ms, ttft_ms,
+-                 total_ms > 0 ? 1000.0 * (double) produced.size() / total_ms : 0.0);
++                 out.produced.size(), (long long) o.tokens.size(), total_ms, out.ttft_ms,
++                 total_ms > 0 ? 1000.0 * (double) out.produced.size() / total_ms : 0.0);
+     if (logits_dump.is_open()) {
+         logits_dump.seekp(0);
+         const int32_t hdr[2] = {(int32_t)n_vocab, (int32_t)logits_rows};
+diff --git a/engine/src/exl3/run/options.cpp b/engine/src/exl3/run/options.cpp
+index 321fc2b2b..3ef9191d4 100644
+--- a/engine/src/exl3/run/options.cpp
++++ b/engine/src/exl3/run/options.cpp
+@@ -163,6 +163,7 @@ void parse_impl(int argc, const char* const* argv, Options& o) {
+         }
+         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
+         else if (a == "--greedy") o.greedy = true;
++        else if (a == "--serve") o.serve = true;   // resident engine: reads GEN lines, streams T/DONE
+         // VERBATIM, fork generate.cpp L2751: an explicit seed implies sampling.
+         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
+         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
+@@ -177,6 +178,7 @@ void parse_impl(int argc, const char* const* argv, Options& o) {
+         }
+     }
+     if (o.exl3_dir.empty()) throw Fail("--exl3 DIR is required: strata-exl3 runs an EXL3 safetensors model dir");
++    if (o.serve && !o.tokens.empty()) throw Fail("--serve reads GEN lines from stdin; --tokens/--tokens-file are the one-shot path");
+ }
+ 
+ } // namespace
+diff --git a/engine/src/exl3/run/options.hpp b/engine/src/exl3/run/options.hpp
+index f0a06465c..c8774fc30 100644
+--- a/engine/src/exl3/run/options.hpp
++++ b/engine/src/exl3/run/options.hpp
+@@ -23,6 +23,7 @@ struct Options {
+     int top_k = 20;
+     float top_p = 0.95f;
+     float temperature = 1.0f;
++    bool serve = false;               // --serve: resident engine (GEN lines on stdin), not one-shot (--tokens)
+     std::string dump_logits;          // one line of logits per generated position
+     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
+     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
+@@ -318,8 +319,6 @@ struct Options {
+     /// --layer-split auto, run on CUDA0 alone when it holds every profiled expert pair plus the whole session (KV),
+     /// the drafter and the reserve - a split then only adds hand-offs (two RDNA4 cards: 1,384 vs 1,794 tok/s at 4K)
+     bool split_skip_if_fits = false;
+-    /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
+-    bool serve = false;
+     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
+     bool vision = false;
+     int adapt_swaps = 96;
+diff --git a/engine/src/exl3/run/serve.cpp b/engine/src/exl3/run/serve.cpp
+new file mode 100644
+index 000000000..b43fac378
+--- /dev/null
++++ b/engine/src/exl3/run/serve.cpp
+@@ -0,0 +1,191 @@
++// engine/src/exl3/run/serve.cpp - the resident loop for `strata-exl3 --serve` (A2a).
++// Shape precedent: engine/src/hy4flash_gguf/serve.cpp. Protocol citations: .pi/port/EXL3_SERVE_CONTRACT.md.
++#include "serve.hpp"
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <thread>
++
++namespace strata::exl3::run {
++namespace {
++
++/// Read stdin on a separate thread so STOP can interrupt active generation. QUIT may arrive while
++/// the client still holds stdin open, so the reader owns the queue until EOF (hy4 :31-38).
++class Lines {
++public:
++    explicit Lines(std::istream& src) : src_(src) {
++        thread_ = std::thread([this] { read(); });
++        thread_.detach();
++    }
++
++    /// The next line, or false when the stream has ended and nothing is queued.
++    bool next(std::string& out) {
++        std::unique_lock<std::mutex> lk(m_);
++        cv_.wait(lk, [this] { return !q_.empty() || eof_; });
++        if (q_.empty()) return false;
++        out = std::move(q_.front());
++        q_.pop_front();
++        return true;
++    }
++
++    /// Poll STOP without consuming a queued generation request.  QUIT is NOT consumed here: it
++    /// means "finish this request, then exit", so the main loop's next() owns it (server.py sends
++    /// QUIT while still expecting the in-flight DONE).
++    bool poll_control(std::string& out) {
++        std::lock_guard<std::mutex> lk(m_);
++        if (q_.empty()) return false;
++        if (q_.front() != "STOP") return false;
++        out = std::move(q_.front());
++        q_.pop_front();
++        return true;
++    }
++
++private:
++    void read() {
++        std::string line;
++        while (std::getline(src_, line)) {
++            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
++            {
++                std::lock_guard<std::mutex> lk(m_);
++                q_.push_back(line);
++            }
++            cv_.notify_one();
++        }
++        eof_ = true;
++        cv_.notify_all();
++    }
++    std::istream& src_;
++    std::thread thread_;   // detached (hy4 :31-38): QUIT may arrive while the client still holds stdin open
++    std::mutex m_;
++    std::condition_variable cv_;
++    std::deque<std::string> q_;
++    std::atomic<bool> eof_{false};
++};
++
++}  // namespace
++
++bool parse_gen_line(const std::string& line, const kernels::SamplerParams& defaults, ServeRequest& out,
++                    std::string& err) {
++    std::vector<std::string> f;
++    for (std::size_t i = 0; i < line.size();) {
++        while (i < line.size() && line[i] == ' ') ++i;
++        const std::size_t s = i;
++        while (i < line.size() && line[i] != ' ') ++i;
++        if (i > s) f.emplace_back(line.substr(s, i - s));
++    }
++    if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
++    out.max_new = std::atoll(f[1].c_str());
++    if (out.max_new < 1) { err = "GEN max_new must be at least 1"; return false; }
++    out.sp = defaults;
++    bool temperature_given = false;
++    for (std::size_t i = 2; i + 1 < f.size(); ++i) {
++        const std::size_t eq = f[i].find('=');
++        if (eq == std::string::npos) continue;   // an unknown positional field: ignored, as the main engine does
++        const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
++        // The key names are the server's own (server.py builds exactly these; SamplerParams' fields
++        // carry them verbatim). Anything else is a key of the main engine's: ignored, not refused.
++        if (k == "temperature") { out.sp.temperature = (float) std::atof(v.c_str()); temperature_given = true; }
++        else if (k == "top_p") out.sp.top_p = (float) std::atof(v.c_str());
++        else if (k == "top_k") out.sp.top_k = std::atoi(v.c_str());
++        else if (k == "min_p") out.sp.min_p = (float) std::atof(v.c_str());
++        else if (k == "penalty_repeat") out.sp.penalty_repeat = (float) std::atof(v.c_str());
++        else if (k == "penalty_freq") out.sp.penalty_freq = (float) std::atof(v.c_str());
++        else if (k == "penalty_present") out.sp.penalty_present = (float) std::atof(v.c_str());
++        else if (k == "penalty_last_n") out.sp.penalty_last_n = std::atoi(v.c_str());
++        else if (k == "seed") out.sp.seed = std::strtoull(v.c_str(), nullptr, 10);
++    }
++    // A temperature key settles the greedy question for this request; without one the startup
++    // --greedy flag stands. <= 0 means greedy, as everywhere else in the sampler chain.
++    if (temperature_given) out.sp.greedy = !(out.sp.temperature > 0.0f);
++    if (out.sp.top_p <= 0.0f) out.sp.top_p = 1.0f;   // the server omits it rather than sending 0
++    out.ids.clear();
++    const std::string& last = f.back();
++    for (std::size_t i = 0; i < last.size();) {
++        const std::size_t c = last.find(',', i);
++        const std::string t = last.substr(i, c == std::string::npos ? std::string::npos : c - i);
++        if (!t.empty()) out.ids.push_back((int64_t) std::strtoll(t.c_str(), nullptr, 10));
++        if (c == std::string::npos) break;
++        i = c + 1;
++    }
++    if (out.ids.empty()) { err = "GEN had no ids"; return false; }
++    return true;
++}
++
++int serve_loop(const ServeEnv& env, FILE* out, std::istream& in) {
++    if (!env.generate || env.max_context <= 0 || env.vocab <= 0) {
++        std::fprintf(out, "ERR serve: the engine did not hand over its state\n");
++        std::fflush(out);
++        return 2;
++    }
++    // No "hold", no "holdb": single conversation slot, no batch scheduler - server.py then never
++    // sends the hold/BDONE machinery (server.py:908-909).
++    std::fprintf(out, "READY %lld stop\n", (long long) env.max_context);
++    std::fflush(out);
++
++    Lines lines(in);
++    std::string line;
++    while (lines.next(line)) {
++        if (line.empty()) continue;
++        if (line == "QUIT") return 0;
++        if (line == "STOP") continue;   // nothing is running; the main engine ignores it too
++        if (line.rfind("GEN ", 0) != 0) {
++            // VRAM, BGEN and the rest: refused by name, so the server fails that request instead of
++            // waiting for a DONE that will never come.
++            std::fprintf(out, "ERR this engine serves GEN, STOP and QUIT only (got: %.64s)\n", line.c_str());
++            std::fflush(out);
++            continue;
++        }
++
++        ServeRequest req;
++        std::string err;
++        if (!parse_gen_line(line, env.defaults, req, err)) {
++            std::fprintf(out, "ERR %s\n", err.c_str());
++            std::fflush(out);
++            continue;
++        }
++        bool bad_token = false;
++        for (const int64_t id : req.ids)
++            if (id < 0 || id >= env.vocab) bad_token = true;
++        if (bad_token) {
++            std::fprintf(out, "ERR token outside vocabulary\n");
++            std::fflush(out);
++            continue;
++        }
++        if ((int64_t) req.ids.size() + req.max_new > env.max_context) {
++            std::fprintf(out, "ERR the prompt and its %lld new tokens need %llu of %lld context positions\n",
++                         (long long) req.max_new, (unsigned long long)(req.ids.size() + req.max_new),
++                         (long long) env.max_context);
++            std::fflush(out);
++            continue;
++        }
++
++        // STOP cancels the active request between positions; QUIT is left for the loop below.
++        auto should_stop = [&] {
++            std::string ctl;
++            return lines.poll_control(ctl);
++        };
++        ServeOutcome o = env.generate(req, should_stop, [&](int64_t id) {
++            std::fprintf(out, "T %lld\n", (long long) id);
++            std::fflush(out);
++        });
++        if (!o.ok) {
++            // server.py ends a request on an ERR line and expects no DONE (#1059): the engine stays
++            // resident for the next one.
++            std::fprintf(out, "ERR %s\n", o.err.c_str());
++            std::fflush(out);
++            continue;
++        }
++        // The common server reads accepted/offered/reused from the same DONE fields for every model;
++        // this engine drafts nothing and reuses no prefix, so those are zeros (hy4 :567's shape).
++        std::fprintf(out, "DONE %zu %zu %.1f %.1f %s 0 0 0\n", o.produced.size(), req.ids.size(),
++                     o.prompt_ms, o.decode_ms, o.finish);
++        std::fflush(out);
++    }
++    return 0;
++}
++
++}  // namespace strata::exl3::run
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/serve.hpp b/engine/src/exl3/run/serve.hpp
+new file mode 100644
+index 000000000..d9098b3bc
+--- /dev/null
++++ b/engine/src/exl3/run/serve.hpp
+@@ -0,0 +1,64 @@
++// engine/src/exl3/run/serve.hpp - the resident engine loop for `strata-exl3 --serve` (A2a).
++//
++// The wire contract lives in terminal/serve/server.py: READY <ctx> stop, then `GEN <max_new>
++// [key=value ...] <id,id,...>` lines in, `T <id>` per token and one `DONE ...` per request out;
++// STOP interrupts active generation, QUIT exits. The hy4flash_gguf/serve.cpp loop is the shape
++// precedent; .pi/port/EXL3_SERVE_CONTRACT.md cites every claim. Pure C++ - no CUDA here, which is
++// what makes serve_test.cpp able to run the whole loop on a CPU with a fake generator.
++#pragma once
++
++#include "strata/kernels/sampler.hpp"
++
++#include <cstdio>
++#include <functional>
++#include <iostream>
++#include <string>
++#include <vector>
++
++namespace strata::exl3::run {
++
++/// One GEN line's worth of work: the prompt ids, how many tokens to draw, and the sampling for
++/// this request (the startup defaults with the line's own keys applied).
++struct ServeRequest {
++    std::vector<int64_t> ids;
++    int64_t max_new = 1;
++    kernels::SamplerParams sp;
++};
++
++/// What one generation produced. !ok + err: the request failed (the loop prints "ERR <err>" and
++/// sends no DONE - server.py ends a request on an ERR line, #1059).
++struct ServeOutcome {
++    bool ok = false;
++    std::string err;
++    std::vector<int64_t> produced;
++    double prompt_ms = 0.0;
++    double decode_ms = 0.0;
++    double ttft_ms = 0.0;             // first token's latency (the one-shot path prints it)
++    int fail_rc = 1;                  // the one-shot path's exit code when !ok (2 for the context class)
++    const char* finish = "length";   // length | stop | cancel | nonfinite
++};
++
++/// Runs one generation against the resident session. should_stop() becomes true when STOP or QUIT
++/// is pending (the engine polls it between positions); emit(id) streams one token the moment it is
++/// drawn - T lines must not wait for the request to end.
++using GenFn = std::function<ServeOutcome(const ServeRequest&, const std::function<bool()>& should_stop,
++                                         const std::function<void(int64_t)>& emit)>;
++
++struct ServeEnv {
++    int64_t max_context = 0;
++    int64_t vocab = 0;
++    kernels::SamplerParams defaults;   // the startup sampling flags; GEN keys apply on top
++    GenFn generate;
++};
++
++/// "GEN <max_new> [key=value ...] <id,id,...>" -> ServeRequest. The ids are the LAST field (the main
++/// engine's grammar, not a convenience of this one); unknown keys are ignored rather than refused,
++/// as the main engine ignores them, so a server that sends one does not lose the request.
++bool parse_gen_line(const std::string& line, const kernels::SamplerParams& defaults, ServeRequest& out,
++                    std::string& err);
++
++/// The resident loop: READY, then GEN/STOP/QUIT until stdin ends or QUIT arrives. Every protocol
++/// line goes to `out` (stdout in production; a memstream in the test). Returns the exit code.
++int serve_loop(const ServeEnv& env, FILE* out = stdout, std::istream& in = std::cin);
++
++}  // namespace strata::exl3::run
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/serve_test.cpp b/engine/src/exl3/run/serve_test.cpp
+new file mode 100644
+index 000000000..46600495e
+--- /dev/null
++++ b/engine/src/exl3/run/serve_test.cpp
+@@ -0,0 +1,197 @@
++// engine/src/exl3/run/serve_test.cpp - A2a gate: the resident loop's protocol contract, on a CPU.
++//
++// Assert-based, no framework (the suite's style, cf. options_test.cpp); exits with the failure count.
++// serve_loop takes its output FILE* and input istream, so the whole GEN/STOP/QUIT exchange runs here
++// against a fake generator - no card, no model.
++#include "serve.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <sstream>
++#include <string>
++
++namespace {
++
++int failures = 0;
++
++void check(bool ok, const char* what) {
++    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; }
++}
++
++/// Runs serve_loop over `input` with a fake generator and returns everything it printed.
++std::string run_loop(const strata::exl3::run::ServeEnv& env, const std::string& input) {
++    std::istringstream in(input);
++    char* buf = nullptr;
++    size_t len = 0;
++    FILE* out = open_memstream(&buf, &len);
++    const int rc = strata::exl3::run::serve_loop(env, out, in);
++    std::fflush(out);
++    const std::string text(buf ? buf : "");
++    std::fclose(out);
++    free(buf);
++    check(rc == 0, "serve_loop returns 0");
++    return text;
++}
++
++strata::exl3::run::ServeEnv env() {
++    strata::exl3::run::ServeEnv e;
++    e.max_context = 64;
++    e.vocab = 1000;
++    e.defaults.temperature = 0.8f;
++    // A fake generator: emits the ids back-to-front, twice, then stops at max_new.
++    e.generate = [](const strata::exl3::run::ServeRequest& req, const std::function<bool()>& should_stop,
++                    const std::function<void(int64_t)>& emit) {
++        strata::exl3::run::ServeOutcome o;
++        o.ok = true;
++        for (int64_t i = 0; i < req.max_new && !should_stop(); ++i) {
++            const int64_t id = 500 - i;
++            emit(id);
++            o.produced.push_back(id);
++        }
++        o.finish = "length";
++        return o;
++    };
++    return e;
++}
++
++void test_ready_line() {
++    const std::string text = run_loop(env(), "QUIT\n");
++    check(text.rfind("READY 64 stop\n", 0) == 0, "READY <ctx> stop is the first line");
++}
++
++void test_happy_path() {
++    const std::string text = run_loop(env(), "GEN 2 7,8,9\nQUIT\n");
++    check(text.find("T 500\n") != std::string::npos, "first token streamed");
++    check(text.find("T 499\n") != std::string::npos, "second token streamed");
++    // DONE produced prompt_tokens prompt_ms decode_ms finish drafts_offered... -> 8 positional fields.
++    const auto at = text.find("DONE ");
++    check(at != std::string::npos, "DONE line present");
++    if (at == std::string::npos) return;
++    std::istringstream done(text.substr(at));
++    std::string kw;
++    int produced = 0, prompt_tokens = 0;
++    double pms = 0, dms = 0;
++    std::string finish;
++    done >> kw >> produced >> prompt_tokens >> pms >> dms >> finish;
++    check(produced == 2 && prompt_tokens == 3, "DONE carries produced + prompt_tokens");
++    check(finish == "length", "DONE finish=length");
++    // The T lines must precede the DONE line.
++    check(text.find("T 500\n") < at, "tokens stream before DONE");
++}
++
++void test_refusals() {
++    const std::string text = run_loop(env(), "VRAM 1024\nGEN 0 7\nGEN 2 99999\nQUIT\n");
++    check(text.find("ERR this engine serves GEN, STOP and QUIT only") != std::string::npos,
++          "non-GEN command refused by name");
++    check(text.find("ERR GEN max_new must be at least 1") != std::string::npos, "max_new < 1 refused");
++    check(text.find("ERR token outside vocabulary") != std::string::npos, "id >= vocab refused");
++    check(text.find("DONE") == std::string::npos, "no request ran, so no DONE");
++}
++
++void test_context_fit() {
++    const std::string text = run_loop(env(), "GEN 10 1,2,3\nQUIT\n");   // 3 + 10 > 64? no; make it big:
++    check(text.find("DONE ") != std::string::npos, "fitting request runs");
++    const std::string text2 = run_loop(env(), "GEN 62 5,5,5\nQUIT\n");  // 3 + 62 = 65 > 64
++    check(text2.find("context positions") != std::string::npos, "oversized request refused with the reason");
++}
++
++void test_stop_when_idle_and_quit() {
++    const std::string text = run_loop(env(), "STOP\nGEN 1 1\nQUIT\n");
++    check(text.find("ERR") == std::string::npos, "idle STOP is ignored, not an error");
++    check(text.find("T 500\n") != std::string::npos, "request after idle STOP still runs");
++}
++
++void test_cancel_mid_request() {
++    strata::exl3::run::ServeEnv e = env();
++    // A generator that polls should_stop every draw: with STOP queued ahead of QUIT it sees one.
++    e.generate = [](const strata::exl3::run::ServeRequest& req, const std::function<bool()>& should_stop,
++                    const std::function<void(int64_t)>& emit) {
++        strata::exl3::run::ServeOutcome o;
++        o.ok = true;
++        for (int64_t i = 0; i < req.max_new; ++i) {
++            if (should_stop()) { o.finish = "cancel"; break; }
++            emit(500 - i);
++            o.produced.push_back(i == 0 ? 500 : 499);
++        }
++        return o;
++    };
++    const std::string text = run_loop(e, "GEN 10 1\nSTOP\nQUIT\n");
++    check(text.find(" cancel 0 0 0\n") != std::string::npos,
++          "a cancelled request ends DONE with finish=cancel");
++    check(text.find("DONE ") != std::string::npos, "cancelled request still reports DONE");
++}
++
++void test_quit_mid_request() {
++    strata::exl3::run::ServeEnv e = env();
++    e.generate = [](const strata::exl3::run::ServeRequest& req, const std::function<bool()>& should_stop,
++                    const std::function<void(int64_t)>& emit) {
++        strata::exl3::run::ServeOutcome o;
++        o.ok = true;
++        for (int64_t i = 0; i < req.max_new; ++i) {
++            if (should_stop()) { o.finish = "cancel"; break; }
++            emit(500 - i);
++            o.produced.push_back(i == 0 ? 500 : 499);
++        }
++        return o;
++    };
++    const std::string text = run_loop(e, "GEN 10 1\nQUIT\n");   // QUIT waits for this request's DONE, then exits
++    check(text.find("DONE ") != std::string::npos, "QUIT mid-request still reports the request's DONE first");
++}
++
++void test_failed_request_no_done() {
++    strata::exl3::run::ServeEnv e = env();
++    e.generate = [](const strata::exl3::run::ServeRequest&, const std::function<bool()>&,
++                    const std::function<void(int64_t)>&) {
++        strata::exl3::run::ServeOutcome o;
++        o.ok = false;
++        o.err = "the device faulted";
++        return o;
++    };
++    const std::string text = run_loop(e, "GEN 1 1\nGEN 1 2\nQUIT\n");
++    check(text.find("ERR the device faulted") != std::string::npos, "failed request says why on ERR");
++    // The first request's ERR must not swallow the second: the engine stays resident.
++    const auto first = text.find("ERR the device faulted");
++    const auto last = text.rfind("ERR the device faulted");
++    check(first != std::string::npos && first != last, "engine survives a failed request");
++    check(text.find("DONE") == std::string::npos, "a failed request sends no DONE (#1059)");
++}
++
++void test_parse_gen_keys() {
++    strata::kernels::SamplerParams defaults;
++    defaults.temperature = 1.0f;
++    defaults.top_k = 20;
++    strata::exl3::run::ServeRequest r;
++    std::string err;
++    check(strata::exl3::run::parse_gen_line("GEN 4 temperature=0.7 top_p=0.9 top_k=40 min_p=0.05 "
++                                            "penalty_repeat=1.2 penalty_last_n=64 seed=42 1,2,3",
++                                            defaults, r, err),
++          "the server's full key set parses");
++    check(err.empty(), "no error on the full key set");
++    check(r.max_new == 4 && r.ids.size() == 3 && r.ids[0] == 1 && r.ids[2] == 3, "max_new + ids");
++    check(r.sp.temperature == 0.7f && !r.sp.greedy, "temperature applies and un-greedies");
++    check(r.sp.top_k == 40 && r.sp.min_p == 0.05f && r.sp.penalty_repeat == 1.2f &&
++          r.sp.penalty_last_n == 64 && r.sp.seed == 42, "each key lands on its field");
++    check(strata::exl3::run::parse_gen_line("GEN 1 unknown_key=9 image=/x.png 7", defaults, r, err),
++          "unknown keys are ignored, not refused");
++    check(r.ids.size() == 1 && r.ids[0] == 7, "ids are the LAST field even among unknown keys");
++    check(strata::exl3::run::parse_gen_line("GEN 1 temperature=0 7", defaults, r, err) && r.sp.greedy,
++          "temperature=0 means greedy for this request");
++    check(!strata::exl3::run::parse_gen_line("GEN 2", defaults, r, err), "ids-less GEN refused");
++    check(!strata::exl3::run::parse_gen_line("GEN x 1", defaults, r, err), "non-numeric max_new is refused");
++}
++
++}  // namespace
++
++int main() {
++    test_ready_line();
++    test_happy_path();
++    test_refusals();
++    test_context_fit();
++    test_stop_when_idle_and_quit();
++    test_cancel_mid_request();
++    test_quit_mid_request();
++    test_failed_request_no_done();
++    test_parse_gen_keys();
++    if (failures == 0) std::fputs("serve_test: all pass\n", stderr);
++    return failures;
++}
+\ No newline at end of file
+-- 
+2.56.1
+

@@ -1,0 +1,73 @@
+From 9c51f994cb958fb38106b08f0f76c4e98c256f43 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:45:24 -0700
+Subject: [PATCH 110/118] feat(nix): devshell exports the ROCm/HIP env; build
+ app gains STRATA_EXL3_GEOMETRY knob
+
+S1: nix develop sources envSetup + strata_rocm so built engines run without manual
+exports; STRATA_EXL3_GEOMETRY=qwen4 configures build-qwen4-exl3-hip with
+-DSTRATA_EXL3_QWEN4_35B=ON, unset/flash keeps build-exl3-hip byte-identical; invalid
+knob refused with the two valid values. Green: nix flake check, nix build .#build
+(shellcheck), devshell smoke, both geometries built in-tree.
+---
+ flake.nix | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/flake.nix b/flake.nix
+index d70be0aae..06c7986d1 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -51,8 +51,8 @@
+ 
+     apps = rec {
+       # Build Once: wheels, ROCm, then the default `strata` plus the EXL3 engine and its test
+-      # binaries.  One build dir for now (default geometry, Qwen3.8-Flash-Next); the Qwen4-35B
+-      # variant (-DSTRATA_EXL3_QWEN4_35B=ON in a second dir) lands with plan slice 4.3.
++      # binaries. Geometry knob: STRATA_EXL3_GEOMETRY=qwen4 builds Qwen4-35B-A3B (qwen4_moe)
++      # into build-qwen4-exl3-hip; unset/flash keeps the Qwen3.8-Flash-Next build byte-identical.
+       build = pkgs.writeShellApplication {
+         name = "strata-build";
+         runtimeInputs = [pkgs.python3 pkgs.git pkgs.cmake pkgs.ninja pkgs.coreutils];
+@@ -69,13 +69,19 @@
+             -DSTRATA_BUILD_EXL3=ON -DSTRATA_EXL3_PYTHON=$PWD/.venv/bin/python
+             -DCMAKE_HIP_ARCHITECTURES=$archs -DCMAKE_HIP_COMPILER=$ROCM_ROOT/llvm/bin/clang++
+             -DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM_ROOT -DCMAKE_PREFIX_PATH=$ROCM_PREFIX"
+-          echo "building the HIP engines for $archs (CUDA off) against $ROCM_ROOT ..."
++          geom="$(printenv STRATA_EXL3_GEOMETRY)" || geom="flash"
++          case "$geom" in
++            flash) buildDir="build-exl3-hip" ;;
++            qwen4) defs="$defs -DSTRATA_EXL3_QWEN4_35B=ON"; buildDir="build-qwen4-exl3-hip" ;;
++            *) echo "STRATA_EXL3_GEOMETRY: 'flash' (default, Qwen3.8-Flash-Next) or 'qwen4' (Qwen4-35B-A3B)" >&2; exit 1 ;;
++          esac
++          echo "building the HIP engines for $archs ($geom geometry) against $ROCM_ROOT ..."
+           # shellcheck disable=SC2086  # $defs is deliberately split into cmake arguments
+-          cmake -S engine -B build-exl3-hip -G Ninja -DCMAKE_BUILD_TYPE=Release $defs \
++          cmake -S engine -B "$buildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release $defs \
+             -DCMAKE_HIP_FLAGS="--rocm-path=$ROCM_ROOT --rocm-device-lib-path=$ROCM_ROOT/lib/llvm/amdgcn/bitcode"
+-          cmake --build build-exl3-hip -j4 --target strata strata-exl3 \
++          cmake --build "$buildDir" -j4 --target strata strata-exl3 \
+             exl3_parity exl3_route_plan_test exl3_band8_store_test exl3_gemv_parity exl3_gpu_parity
+-          echo "built: build-exl3-hip/{strata,strata-exl3} + the five exl3 test binaries"
++          echo "built: $buildDir/{strata,strata-exl3} + the five exl3 test binaries"
+         '';
+       };
+     };
+@@ -94,5 +100,15 @@
+         program = "${pkgs.lib.getExe apps.build}";
+       };
+     };
++
++    # `nix develop` exports the runtime env the built engines need (ROCm libs, HIP vars), so no
++    # manual exports are required; with no .venv/ROCm yet it warns instead of failing.
++    devShells.${system}.default = pkgs.mkShell {
++      name = "strata-exl3";
++      nativeBuildInputs = [pkgs.python3 pkgs.git pkgs.cmake pkgs.ninja pkgs.coreutils];
++      shellHook = envSetup + ''
++        strata_rocm || echo "no ROCm for gfx1200/gfx1201 yet: run 'nix run .#build' first (docs/AMD_HIP.md)" >&2
++      '';
++    };
+   };
+ }
+-- 
+2.56.1
+

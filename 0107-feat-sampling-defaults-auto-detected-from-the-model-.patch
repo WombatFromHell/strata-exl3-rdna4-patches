@@ -1,0 +1,226 @@
+From cf45c3bc764dbe67acefe7e5f95401e4b25ba055 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:35:32 -0700
+Subject: [PATCH 107/118] feat: sampling defaults auto-detected from the
+ model's generation_config.json (EXL3 + GGUF routes)
+
+---
+ .pi/PLAN.md                                   | 35 ++++++++
+ terminal/serve/server.py                      |  9 +-
+ terminal/serve/server_parts/http_api.py       | 59 ++++++++++++-
+ .../test_generation_config_sampling.py        | 88 +++++++++++++++++++
+ 4 files changed, 189 insertions(+), 2 deletions(-)
+ create mode 100644 terminal/tests/terminal/test_generation_config_sampling.py
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 2df9dc699..af3a84449 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -300,6 +300,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+     open_server_warning,
+     origin_allowed,
+     origins_of,
++    generation_config_sampling,
+     parse_config_text,
+     read_config,
+     mtp_greedy_default,
+@@ -10141,10 +10142,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         # missing shard or a plugin would break the promise the flag makes.
+         env = child_env(cfg, offline=a.offline)
+         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+-        sampling_defaults = sampling_defaults_from_config(cfg)
++        auto_sampling, auto_src = generation_config_sampling(cfg)
++        sampling_defaults = sampling_defaults_from_config(cfg, auto=auto_sampling)
+         if sampling_defaults:
+             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
+             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
++        explicit = cfg.get("sampling") or {}
++        detected = {k: v for k, v in auto_sampling.items() if k not in explicit}
++        if auto_src and detected:
++            pretty = ", ".join(f"{k}={v}" for k, v in detected.items())
++            print(f"[strata] sampling defaults detected from {auto_src}: {pretty}", flush=True)
+         lazy = a.lazy or cfg.get("lazy_load") is True
+         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
+             print(line, flush=True)
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index 7de42ec0e..072d6ff2c 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -519,7 +519,7 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
+         return cfg
+ 
+ 
+-def sampling_defaults_from_config(cfg: dict) -> dict:
++def sampling_defaults_from_config(cfg: dict, auto: dict | None = None) -> dict:
+     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
+     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
+     presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, penalty_last_n (also
+@@ -529,6 +529,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
+     are named at startup and ignored."""
+     out = {}
+     block = dict(cfg.get("sampling") or {})
++    block = {**(auto or {}), **block}          # the model's own generation_config.json fills what the config leaves out
+     for alias, canon in SAMPLING_ALIASES.items():      # #1819: llama.cpp's names for the same two fields
+         if block.get(alias) is not None:
+             if block.get(canon) is not None:
+@@ -601,6 +602,62 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
+     return out
+ 
+ 
++def generation_config_sampling(cfg: dict) -> tuple[dict, str]:
++    """The model's own generation_config.json as sampling defaults (({}, "") when no card is there).
++    EXL3 names its model dir with --exl3; the GGUF route names the pack/native files whose folder (and parent)
++    is searched, so both formats detect the same way. A card value out of range or unreadable is warned about
++    and skipped: a file that ships with the model must not stop the server, unlike a typo in the run config's
++    own sampling block, which stays fatal.
++
++    shortcut: only generation_config.json files are read; GGUF KV metadata (kv_count=0 on this tree's packs)
++    is not parsed - add that when a GGUF release actually carries sampler keys."""
++    cwd = Path(cfg.get("cwd") or ".")
++    args = cfg.get("args") or []
++    bases = []
++    for i, arg in enumerate(args):
++        if arg in ("--exl3", "--pack", "--native") and i + 1 < len(args) and not args[i + 1].startswith("--"):
++            p = Path(args[i + 1])
++            bases.append(p if p.is_absolute() else cwd / p)
++    src, card = "", None
++    for base in bases:
++        for folder in ((base, base.parent) if base.is_dir() else (base.parent,)):
++            candidate = folder / "generation_config.json"
++            if candidate.is_file():
++                src, card = str(candidate), candidate
++                break
++        if card:
++            break
++    if not card:
++        return {}, ""
++    try:
++        raw = json.load(open(card, encoding="utf-8"))
++    except (OSError, ValueError) as exc:
++        print(f"[strata] {src} could not be read ({exc}); no sampling defaults detected", flush=True)
++        return {}, ""
++    out: dict = {}
++
++    def number(key, lo, hi, cast):
++        value = raw.get(key)
++        if value is None:
++            return
++        if isinstance(value, (int, float)) and not isinstance(value, bool) and lo <= value <= hi:
++            out[key] = cast(value)
++        else:
++            print(f"[strata] {src}: sampling.{key}={value!r} is out of range, ignored", flush=True)
++
++    number("temperature", 0, float("inf"), float)
++    number("top_p", 0, 1, float)          # the strict 0 < top_p <= 1 check lives in sampling_defaults_from_config
++    number("min_p", 0, 1, float)
++    if (value := raw.get("top_k")) is not None:
++        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 64:
++            out["top_k"] = value
++        else:
++            print(f"[strata] {src}: sampling.top_k={value!r} is not an integer 1..64, ignored", flush=True)
++    if "temperature" not in out and raw.get("do_sample") is False:
++        out["temperature"] = 0.0
++    return out, src
++
++
+ SPLIT_KEYS = ("split_fallback", "split_engine_note")
+ 
+ 
+diff --git a/terminal/tests/terminal/test_generation_config_sampling.py b/terminal/tests/terminal/test_generation_config_sampling.py
+new file mode 100644
+index 000000000..cd0865101
+--- /dev/null
++++ b/terminal/tests/terminal/test_generation_config_sampling.py
+@@ -0,0 +1,88 @@
++"""Model sampling params adhere to the model's own generation_config.json, auto-detected for both formats:
++the EXL3 route names its model dir with --exl3; the GGUF route names the pack/native/trunk files whose folders
++(and parents) are searched. The run config's explicit `sampling` block wins per field; a broken card is warned
++about and skipped, never fatal (an explicit config typo stays fatal). Throw-away config folders only."""
++
++from __future__ import annotations
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from serve.server_parts.http_api import generation_config_sampling, sampling_defaults_from_config
++
++CARD = {"do_sample": True, "temperature": 1.0, "top_k": 20, "top_p": 0.95}
++
++
++class GenerationConfigSampling(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory(prefix="strata-genconf-")
++        self.addCleanup(temp.cleanup)
++        self.dir = Path(temp.name)
++
++    def write_card(self, folder: Path, card=CARD) -> Path:
++        folder.mkdir(parents=True, exist_ok=True)
++        path = folder / "generation_config.json"
++        path.write_text(json.dumps(card), encoding="utf-8")
++        return path
++
++    def test_exl3_model_dir_is_detected(self):
++        model = self.dir / "Qwen4-EXL3"
++        self.write_card(model)
++        cfg = {"args": ["--exl3", str(model), "--spec", "4"]}
++        got, src = generation_config_sampling(cfg)
++        self.assertEqual(got, {"temperature": 1.0, "top_k": 20, "top_p": 0.95})
++        self.assertEqual(src, str(model / "generation_config.json"))
++
++    def test_gguf_native_file_finds_the_card_in_its_folder(self):
++        model = self.dir / "Qwen4-GGUF"
++        self.write_card(model)
++        native = model / "model-trunk40.gguf"
++        native.write_bytes(b"")
++        got, src = generation_config_sampling({"args": ["--native", str(native)]})
++        self.assertEqual(got["temperature"], 1.0)
++        self.assertEqual(src, str(model / "generation_config.json"))
++
++    def test_gguf_pack_folder_searches_its_parent(self):
++        model = self.dir / "Qwen4-GGUF"
++        self.write_card(model)
++        pack = model / "model.pack"          # the real layout: the card sits beside the pack folder
++        pack.mkdir(parents=True)
++        got, _ = generation_config_sampling({"args": ["--pack", str(pack)]})
++        self.assertEqual(got["temperature"], 1.0)
++
++    def test_no_card_anywhere_is_not_an_error(self):
++        model = self.dir / "no-card"
++        model.mkdir()
++        self.assertEqual(generation_config_sampling({"args": ["--exl3", str(model)]}), ({}, ""))
++        self.assertEqual(generation_config_sampling({"args": ["--max-context", "32768"]}), ({}, ""))
++
++    def test_do_sample_false_without_temperature_is_greedy(self):
++        model = self.dir / "greedy-model"
++        self.write_card(model, {"do_sample": False, "top_k": 20})
++        got, _ = generation_config_sampling({"args": ["--exl3", str(model)]})
++        self.assertEqual(got, {"temperature": 0.0, "top_k": 20})
++
++    def test_a_broken_card_is_skipped_not_fatal(self):
++        model = self.dir / "broken"
++        self.write_card(model, {"temperature": "hot", "top_p": 1.5, "top_k": 999, "min_p": 0.01})
++        got, src = generation_config_sampling({"args": ["--exl3", str(model)]})
++        self.assertEqual(got, {"min_p": 0.01})
++        self.assertTrue(src)
++
++    def test_explicit_config_block_wins_per_field(self):
++        model = self.dir / "m"
++        self.write_card(model)
++        auto, _ = generation_config_sampling({"args": ["--exl3", str(model)]})
++        cfg = {"args": ["--exl3", str(model)], "sampling": {"temperature": 0.8}}
++        merged = sampling_defaults_from_config(cfg, auto=auto)
++        self.assertEqual((merged["temperature"], merged["top_k"], merged["top_p"]), (0.8, 20, 0.95))
++
++    def test_an_explicit_bad_value_stays_fatal(self):
++        with self.assertRaises(SystemExit):
++            sampling_defaults_from_config({"sampling": {"temperature": -1}}, auto={"top_k": 20})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
+-- 
+2.56.1
+

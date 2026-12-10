@@ -1,0 +1,28 @@
+From 3e73be7b9db6ee52e08f2c060c448de31f1d46b1 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:26:43 -0700
+Subject: [PATCH 022/118] exl3: link strata_engine into strata-exl3 (2.1d-4:
+ session/verify/head composed layer)
+
+---
+ .pi/PLAN.md             | 11 +++++++++++
+ engine/cmake/exl3.cmake |  3 ++-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/engine/cmake/exl3.cmake b/engine/cmake/exl3.cmake
+index a022e23a3..d0b32c551 100644
+--- a/engine/cmake/exl3.cmake
++++ b/engine/cmake/exl3.cmake
+@@ -96,7 +96,8 @@ endif()
+ # ggml* calls exl3_pack makes) + the backend runtime. Static archives resolve on demand, so the skeleton
+ # main stays small until Phase 2 adds the run-path TUs.
+ target_link_libraries(strata-exl3 PRIVATE
+-  strata-exl3-artifact strata-exl3-kernels strata_core strata_kernels ggml-base ${_strata_gpu_runtime_target})
++  strata-exl3-artifact strata-exl3-kernels strata_core strata_kernels strata_engine ggml-base
++  ${_strata_gpu_runtime_target})   # strata_engine (2.1d-4): the composed layer - session, verify, head
+ # exl3.cu's GEMM paths need BLAS at link, the same split the parity TUs use (CUDA::cublas vs hipblas).
+ if(STRATA_ENABLE_CUDA)
+   target_link_libraries(strata-exl3 PRIVATE CUDA::cublas)
+-- 
+2.56.1
+

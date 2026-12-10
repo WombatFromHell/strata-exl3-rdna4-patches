@@ -1,0 +1,201 @@
+From 1c6c54a4a422690dc73e2f34901e71441b8086ea Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:02:07 -0700
+Subject: [PATCH 104/118] feat: DO-1 gfx12 tuned fast defaults by default -
+ serve-side GFX12_PERF_ENV (19 keys, engine-table trio and CPU/sizing keys
+ excluded; STRATA_KV_PREFETCH stays out - =1 deadlocks the EXL3 spec window on
+ gfx1201, host blocks in run_multi_impl while the GPU spins on a flag whose
+ raise sits behind it, bisect-measured, opt-in only) +
+ qwen4_family.gfx12_perf_default_env gated on any detected gfx1200/gfx1201
+ (iGPU beside it does not hold them back), per-name user-wins at any value, no
+ engine-version gate; wired as qwen4_kind.with_gfx12_perf_env from
+ server.child_env with a startup announcement; Gfx12PerfDefaultsTests green
+ (halo file 25 passed); DO-3 port dropped uncommitted (strata launch /
+ serve.server is the frontend); DO-5 recorded for the serve-script rework
+
+---
+ .pi/PLAN.md                                   | 14 ++++-
+ docs/RDNA4_PERFORMANCE.md                     |  9 ++--
+ terminal/serve/qwen4_kind.py                  | 14 +++++
+ terminal/serve/server.py                      |  1 +
+ terminal/strata_control/qwen4_family.py       | 45 ++++++++++++++++
+ .../tests/terminal/test_halo_q4_control.py    | 51 +++++++++++++++++++
+ 6 files changed, 128 insertions(+), 6 deletions(-)
+
+diff --git a/docs/RDNA4_PERFORMANCE.md b/docs/RDNA4_PERFORMANCE.md
+index e722b333e..9eeea4c40 100644
+--- a/docs/RDNA4_PERFORMANCE.md
++++ b/docs/RDNA4_PERFORMANCE.md
+@@ -75,10 +75,11 @@ The planned wiring (phase 1 of the port's multi-phase implementation plan, track
+ - detect RDNA3/RDNA4 from device properties at startup (the fork's template,
+   `fork_generate.cpp:3160-3185`);
+ - apply the fast-defaults set (~20 knobs, serial-prefill and decode) and print the applied switches;
+-- default `STRATA_KV_PREFETCH=1` and `STRATA_KV_HOST_DMA=1` when RAM KV streaming is active
+-  (`kv_mode == 1`), as fork `b84fe266c` does — that commit hides 524K-token streamed prefill
+-  kv_stage overhead from 6,161 ms to 3 ms (RX 7900 XTX); transfer scheduling only, arithmetic
+-  untouched;
++- default `STRATA_KV_HOST_DMA=1`; `STRATA_KV_PREFETCH` stays opt-in. The fork gates it on RAM KV
++  streaming (`kv_mode == 1`, commit `b84fe266c` hides 524K-token streamed prefill kv_stage overhead from
++  6,161 ms to 3 ms, RX 7900 XTX), but a default-on `STRATA_KV_PREFETCH=1` deadlocks the EXL3 spec window on
++  gfx1201 (host blocks in `run_multi_impl` while the GPU spins on a flag whose raise sits behind it);
++  bisect-measured on Navi 48 (gfx1201): off costs nothing with resident KV (prefill 3,734 vs 3,698 tok/s).
+ - `STRATA_SELECT_WMMA` is in the fork's applier set; whether the EXL3 wiring keeps it or drops it
+   follows the open policy decision (D1) above.
+ - Nine of the applier's knobs have no reader in this tree (`STRATA_EXL3_PEER_*`, `STRATA_DF2_MIN_P`,
+diff --git a/terminal/serve/qwen4_kind.py b/terminal/serve/qwen4_kind.py
+index 9d0305bee..e778a7e06 100644
+--- a/terminal/serve/qwen4_kind.py
++++ b/terminal/serve/qwen4_kind.py
+@@ -499,6 +499,20 @@ def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool =
+ 
+ EXACT_DEFAULT_NOTE = "this card runs the engine's EXACT form by default ({names}); set STRATA_HALO_Q4=0 or STRATA_RDNA23=0 in the config's env (or the environment) to turn it off"
+ 
++GFX12_PERF_NOTE = ("RDNA4 card: {n} tuned fast defaults are on by default (docs/RDNA4_PERFORMANCE.md); a name already in your environment or this config stays as you set it, "
++                   "and any of them set to 0 is left out")
++
++
++def with_gfx12_perf_env(cfg: dict, env: dict, *, archs=None, announce: bool = True) -> dict:
++    """env with the tuned RDNA4 (gfx1200 / gfx1201) fast defaults of a HIP start (qwen4_family.gfx12_perf_default_env).  Per name: one the person already set stays out.  Nothing for another backend or card."""
++    from strata_control import qwen4_family
++    add = qwen4_family.gfx12_perf_default_env(cfg.get("backend"), env=env, archs=archs)
++    if add:
++        if announce:
++            print(f"[strata] {GFX12_PERF_NOTE.format(n=len(add))}", flush=True)
++        env.update(add)
++    return env
++
+ 
+ def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
+     """`--conversation-cache-min-free-mib N` (N = the RAM kept free, in MiB) for the same start, so the parked conversations never eat into the RAM the system keeps: the engine's own floor is 2560 MiB.
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 74a9c4e13..2df9dc699 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -4431,6 +4431,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
+     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
+         env[str(k)] = str(v)
+     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
++    qwen4_kind.with_gfx12_perf_env(cfg, env)           # RDNA4 (gfx1200 / gfx1201): the tuned fast defaults by default (a name of the person's in the environment or the config stays at any value)
+     if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
+         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
+     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
+diff --git a/terminal/strata_control/qwen4_family.py b/terminal/strata_control/qwen4_family.py
+index 0938d1b93..356894720 100644
+--- a/terminal/strata_control/qwen4_family.py
++++ b/terminal/strata_control/qwen4_family.py
+@@ -435,6 +435,51 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
+         return {}
+ 
+ 
++#: Tuned fast defaults for RDNA4 (gfx1200 / gfx1201): the Qwen4-35B-A3B set from the fork's records and this tree's applier audit -- structural or measured-exact switches plus transfer scheduling
++#: (docs/RDNA4_PERFORMANCE.md).  The engine's own gfx12 table (arch_defaults.cpp) already defaults GDN_HEAD / GDN_PP / GDN_CONVL2 and the decode half; those stay there alone.  The CPU-tier quota keys and
++#: the memory sizing (RESIDENT, PREFILL_BORROW, HYBRID*) are not here: they wait for measurement before a default (DO-2).
++GFX12_PERF_ARCHS = ("gfx1200", "gfx1201")
++GFX12_PERF_ENV = {
++    "STRATA_EXL3_RDNA": "1",
++    "STRATA_EXL3_RDNA_NATIVE": "1",
++    "STRATA_EXL3_FUSE": "3",
++    "STRATA_EXL3_WMMA": "1",
++    "STRATA_EXL3_WMMA_STG_PAD": "1",
++    "STRATA_EXL3_NATIVE_GROUPED": "1",
++    "STRATA_EXL3_NATIVE_GROUPED_K5": "1",
++    "STRATA_EXL3_SINGLETON_GROUPED": "1",
++    "STRATA_EXL3_PRIMARY_MULTIROW": "4",
++    "STRATA_EXL3_SKIP_EMPTY_STAGE": "1",
++    "STRATA_EXL3_STAGE_INLINE": "2",
++    "STRATA_EXL3_EXPERT_BATCH": "1",
++    "STRATA_EXL3_RESIDENT_DIRECT_DMA": "1",
++    "STRATA_EXL3_PF_SMALL_WMMA_SILU": "1",
++    "STRATA_EXL3_PREFILL_INDEXED_BATCH": "1",
++    "STRATA_HIP_WMMA": "1",
++    "STRATA_PF_GEMM": "1",
++    "STRATA_WMMA_GEMM": "1",
++    # STRATA_KV_PREFETCH stays out: =1 deadlocks the EXL3 spec window on gfx1201 (host blocks in run_multi_impl while the GPU spins on a flag whose raise sits behind it); bisect-measured, opt-in only.
++    "STRATA_KV_HOST_DMA": "1",
++}
++
++
++def gfx12_perf_default_env(backend=None, *, env: dict | None = None, archs=None) -> dict[str, str]:
++    """The tuned RDNA4 fast defaults a HIP start gets by default: GFX12_PERF_ENV when any detected card is a gfx1200 / gfx1201, {} everywhere else.  Unlike the EXACT pair there is no engine-version gate and
++    the check is per name: every key is an opt-in-style reader that an engine without it ignores (each kernel checks its own arch), so a card that is not RDNA4 runs its own validated path or drops the key,
++    and a name of the person's in the environment or the config -- whatever its value, =0 included -- is left out.  Never raises."""
++    try:
++        if str(backend or "").strip().lower() != "hip":
++            return {}
++        detected = _hip_archs_detected(archs)
++        if not any(a in GFX12_PERF_ARCHS for a in detected):
++            return {}
++        have = os.environ if env is None else env
++        return {k: v for k, v in GFX12_PERF_ENV.items() if k not in have}
++    except Exception:                                        # noqa: BLE001
++        return {}
++
++
++
+ #: the engine's card guard (q4lite/q4_halo.hpp): gfx1151, integrated, 40 CUs (Linux) / 20 WGPs (Windows).  The 8050S (32 CUs / 16 WGPs) and the 8040S are gfx1151 too and get nothing.
+ STRIX_HALO_CARD_CUS = (20, 40)
+ 
+diff --git a/terminal/tests/terminal/test_halo_q4_control.py b/terminal/tests/terminal/test_halo_q4_control.py
+index fa62342d7..f0c208fcb 100644
+--- a/terminal/tests/terminal/test_halo_q4_control.py
++++ b/terminal/tests/terminal/test_halo_q4_control.py
+@@ -426,5 +426,56 @@ class ExactDefaultEnvTests(unittest.TestCase):
+             self.assertFalse([k for k in env if k.startswith(("STRATA_HALO_Q4", "STRATA_RDNA23"))], archs)
+ 
+ 
++class Gfx12PerfDefaultsTests(unittest.TestCase):
++    """RDNA4 (gfx1200 / gfx1201) starts get the tuned fast defaults by default (DO-1, owner 2026-07): any detected RDNA4 card arms them -- an iGPU beside it does not hold them back --
++    per name a value of the person's wins, and there is no engine-version gate: every key is an opt-in-style reader an engine without it ignores."""
++
++    def _env(self, archs, *, backend="hip", have=None):
++        with (mock.patch.object(EC, "hip_archs_present", return_value=list(archs)),
++              mock.patch.object(EC, "hip_archs_from_pci", return_value=list(archs))):
++            return F.gfx12_perf_default_env(backend, env=have if have is not None else {})
++
++    def test_card_to_env_mapping(self):
++        for archs in (["gfx1201"], ["gfx1200"], ["gfx1201", "gfx1036"]):     # an iGPU beside the RDNA4 card does not hold them back (this machine: gfx1201 + gfx1036)
++            with self.subTest(archs=archs):
++                self.assertEqual(self._env(archs), F.GFX12_PERF_ENV)
++        for archs in ([], ["gfx1100"], ["gfx1036"], ["gfx1151"]):
++            with self.subTest(archs=archs):
++                self.assertEqual(self._env(archs), {})
++        for backend in ("cuda", "metal", "sycl", None, ""):
++            with self.subTest(backend=backend):
++                self.assertEqual(self._env(["gfx1201"], backend=backend), {})
++
++    def test_a_name_of_the_persons_wins_per_key(self):
++        add = self._env(["gfx1201"], have={"STRATA_EXL3_WMMA": "0", "STRATA_EXL3_RESIDENT_DIRECT_DMA": ""})
++        self.assertNotIn("STRATA_EXL3_WMMA", add)
++        self.assertNotIn("STRATA_EXL3_RESIDENT_DIRECT_DMA", add)
++        self.assertEqual(len(add), len(F.GFX12_PERF_ENV) - 2)
++
++    def test_kv_prefetch_stays_out_of_the_defaults(self):
++        # STRATA_KV_PREFETCH=1 deadlocks the EXL3 spec window on gfx1201 (host blocks in run_multi_impl while the GPU spins on a flag whose raise sits behind it); bisect-measured, opt-in only.
++        self.assertNotIn("STRATA_KV_PREFETCH", F.GFX12_PERF_ENV)
++
++    def test_the_set_excludes_the_engine_table_and_the_unmeasured_keys(self):
++        # The engine's own gfx12 table (arch_defaults.cpp) keeps GDN_HEAD / GDN_PP / GDN_CONVL2; the CPU-tier quota and sizing keys wait for measurement (DO-2).
++        for name in ("STRATA_GDN_HEAD", "STRATA_GDN_PP", "STRATA_GDN_CONVL2", "STRATA_EXL3_CPU_TIER", "STRATA_EXL3_CPU_THREADS",
++                     "STRATA_EXL3_RESIDENT", "STRATA_EXL3_PREFILL_BORROW", "STRATA_EXL3_SMART_HYBRID"):
++            with self.subTest(name=name):
++                self.assertNotIn(name, F.GFX12_PERF_ENV)
++        self.assertIn("STRATA_EXL3_RDNA", F.GFX12_PERF_ENV)
++
++    def test_a_gfx12_start_carries_the_env(self):
++        cfg = {"backend": "hip", "args": ["--exl3", "/m/Qwen4-35B-A3B-EXL3"], "env": {"STRATA_EXL3_WMMA": "0"}}
++        clean = {k: v for k, v in os.environ.items() if not k.startswith(("STRATA_EXL3_", "STRATA_KV_", "STRATA_HIP_", "STRATA_PF_", "STRATA_WMMA_"))}
++        with (mock.patch.dict(os.environ, clean, clear=True),
++              mock.patch.object(EC, "hip_archs_present", return_value=["gfx1201", "gfx1036"]),
++              mock.patch.object(EC, "hip_archs_from_pci", return_value=["gfx1201", "gfx1036"])):
++            env = S.child_env(cfg)
++        self.assertEqual(env.get("STRATA_EXL3_RDNA"), "1")
++        self.assertEqual(env.get("STRATA_EXL3_WMMA"), "0")                 # the config's own value stays
++        self.assertNotIn("STRATA_GDN_HEAD", env)                            # the engine's gfx12 table owns those, not the Control
++
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.56.1
+

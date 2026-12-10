@@ -1,0 +1,309 @@
+From 693698b5f1c8e5a77706356b3d1f1c9e452ca3ba Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:42:58 -0700
+Subject: [PATCH 028/118] exl3: slice 2.1d-4a - session setup + per-token
+ decode loop + head bind + generation gate script
+
+---
+ .pi/PLAN.md                                |   8 +
+ .pi/port/strata-generation.sh              |  98 +++++++++
+ engine/include/strata/core/native_head.hpp |  31 +++
+ engine/src/exl3/run/main.cpp               | 226 ++++++++++++++++++++-
+ 4 files changed, 361 insertions(+), 2 deletions(-)
+ create mode 100755 .pi/port/strata-generation.sh
+
+diff --git a/engine/include/strata/core/native_head.hpp b/engine/include/strata/core/native_head.hpp
+index ea4588d38..b8e9e51ac 100644
+--- a/engine/include/strata/core/native_head.hpp
++++ b/engine/include/strata/core/native_head.hpp
+@@ -5,6 +5,14 @@
+ #include <string>
+ #include <vector>
+ 
++#if defined(STRATA_EXL3)
++// EXL3 seam includes: bind() below is inline and needs the complete WeightRef + native MMVQ helpers.
++#include <climits>
++#include <cuda_runtime.h>
++#include "strata/core/weights.hpp"
++#include "strata/kernels/native_mmvq.hpp"
++#endif
++
+ namespace strata::kernels {
+ struct BitplaneHeadHandle;
+ }
+@@ -24,6 +32,29 @@ public:
+     NativeHead& operator=(const NativeHead&) = delete;
+ 
+     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
++#if defined(STRATA_EXL3)
++    // EXL3 seam (fork native_head.cpp L31-47): borrow the pack's already-loaded native output projection.
++    // The WeightTable/pack owner must outlive this head; only the activation scratch is owned here.
++    // unload() cudaFree(weights_) UNCONDITIONALLY and the rows live in the pack's arena, so a bound head
++    // must never be unloaded or destroyed - run/main heap-allocates it and leaks it by design (VRAM is
++    // reclaimed with the context).  Layout-neutral: touches only pre-existing members.
++    bool bind(const WeightRef& weight, std::string& err) {
++        if (loaded() || !weight.native_data || !strata::kernels::native_mmvq_supported(weight.native_type) ||
++            weight.ne0 <= 0 || weight.ne0 > INT_MAX || weight.ne0 % 256 || weight.ne1 <= 0 || weight.ne1 > INT_MAX) {
++            err = "native head: cannot bind the loaded output projection";
++            return false;
++        }
++        if (cudaGetDevice(&device_) != cudaSuccess ||
++            cudaMalloc(&scratch_, strata::kernels::native_q8_1_bytes((int) weight.ne0, 1)) != cudaSuccess) {
++            err = "native head: activation scratch allocation failed";
++            return false;
++        }
++        weights_ = const_cast<void*>(weight.native_data);
++        type_ = weight.native_type; n_in_ = (int) weight.ne0; n_out_ = (int) weight.ne1;
++        bytes_ = strata::kernels::native_mmvq_weight_bytes(type_, n_in_, n_out_);
++        return true;
++    }
++#endif
+     void unload();
+     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
+     /// on the host, or a repacked layout that stays in VRAM.
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index 15ee18ca5..a1ad7dc44 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -10,6 +10,11 @@
+ #include "loader.hpp"
+ #include "strata/artifact/exl3_pack.hpp"
+ #include "strata/core/exl3_flags.hpp"
++#include "strata/core/session.hpp"
++#include "strata/core/layer.hpp"
++#include "strata/core/native_head.hpp"
++#include "strata/kernels/sampler.hpp"
++#include <cmath>
+ #include "drive.hpp"
+ #include "strata/artifact/exl3_model.hpp"
+ #include <algorithm>
+@@ -174,6 +179,223 @@ int main(int argc, char** argv) {
+         }
+     }
+ 
+-    std::fputs("strata-exl3: expert stream ready; the generation loop lands in slice 2.1d-4\n", stderr);
+-    return 1;
++    // ---- Slice 2.1d-4a: the session + per-token decode loop (fork generate.cpp's token path in WIP-API
++    // shape).  PLE stays OFF here - upstream's own --no-ple diagnostic mode; 2.1d-4b wires the EXL3
++    // n-gram table.  Single GPU: hi0 = -1, no layer split, no prefill component (prompt positions run
++    // one token at a time through the same loop - teacher forcing, fork L16527 comment).
++    if (o.tokens.empty()) {
++        std::fprintf(stderr, "strata-exl3: --tokens is required (this build has no tokenizer; it consumes token ids)\n");
++        return 2;
++    }
++    const int64_t n_prompt = (int64_t) o.tokens.size();
++    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
++        n_prompt > (int64_t) (o.max_context - o.max_new)) {
++        std::fprintf(stderr, "strata-exl3: positive --max-new/--max-context must fit the prompt and generation\n");
++        return 2;
++    }
++
++    strata::core::SessionState ss;
++    const int64_t K = g.n_expert_used;
++    void* sbuf = nullptr;
++    const uint64_t sb = strata::core::session_bytes(g, o.max_context, K, 0, /*hi0=*/-1);
++    if (cudaMalloc(&sbuf, sb) != cudaSuccess ||
++        strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, /*hi0=*/-1) == 0) {
++        std::fprintf(stderr, "strata-exl3: the session state allocation failed\n");
++        return 1;
++    }
++    strata::core::Doorbell db;
++    ss.db = &db;
++
++    cudaStream_t main_stream = nullptr;
++    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
++        std::fprintf(stderr, "strata-exl3: the stream creation failed\n");
++        return 1;
++    }
++    void* const main_cs = (void*) main_stream;
++
++    float* d_parts = nullptr;
++    if (cudaMalloc(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
++        cudaMemset(d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
++        std::fprintf(stderr, "strata-exl3: the expert parts buffer failed\n");
++        return 1;
++    }
++
++    // The token path allocates nothing per token (P2.T10): the scratch is created once here.
++    strata::core::SessionLoopScratch loop_scratch;
++    struct ScratchFree {
++        strata::core::SessionLoopScratch* p;
++        ~ScratchFree() { if (p != nullptr) p->free(); }
++    } scratch_free{&loop_scratch};
++    if (!loop_scratch.init((size_t) K * g.n_embd * 4, err)) {
++        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++        return 1;
++    }
++
++    strata::core::SessionGraphs gr;
++    if (!strata::core::session_capture(model.wt, g, ss, d_parts, gr, err)) {
++        std::fprintf(stderr, "strata-exl3: session_capture: %s\n", err.c_str());
++        return 1;
++    }
++    strata::core::TokenGraph tgraph;
++    struct TokenGraphFree {
++        strata::core::TokenGraph* p;
++        ~TokenGraphFree() { strata::core::token_graph_free(*p); }
++    } tgraph_free{&tgraph};
++    if (!strata::core::session_capture_token(model.wt, g, ss, d_parts, loop_scratch.y_miss,
++                                             loop_scratch.parts_bytes, tgraph, err, nullptr)) {
++        std::fprintf(stderr, "strata-exl3: session_capture_token: %s\n", err.c_str());
++        return 1;
++    }
++    std::fprintf(stderr, "strata-exl3: token graph captured (%lld layers, one launch per token)\n",
++                 (long long) g.n_layers);
++
++    // The head binds the pack's native output projection.  unload() cudaFree(weights_) unconditionally and
++    // the rows live in the pack's arena, so this head is heap-allocated and never destroyed -
++    // shortcut: leaked at exit by design; VRAM is reclaimed with the context.
++    const strata::core::WeightRef* wo = model.wt.find("output.weight");
++    if (wo == nullptr) {
++        std::fprintf(stderr, "strata-exl3: the pack has no output.weight role\n");
++        return 1;
++    }
++    const int64_t n_vocab = wo->ne1;
++    strata::core::NativeHead* head = new strata::core::NativeHead();
++    if (!head->bind(*wo, err)) {
++        std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++        return 1;
++    }
++
++    float* d_logits = nullptr;
++    float* d_emb = nullptr;
++    int* d_next = nullptr;
++    if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess ||
++        cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess ||
++        cudaMalloc(&d_next, sizeof(int)) != cudaSuccess) {
++        std::fprintf(stderr, "strata-exl3: the logits/embedding/sampler buffers failed\n");
++        return 1;
++    }
++    std::vector<float> logits((size_t) n_vocab);
++
++    strata::core::PoolFn pool_fn = &drive_exl3_pool;   // cur_layer++ happens inside, once per layer
++    void* const pool_user = (void*) &drive;
++
++    strata::kernels::SamplerParams sp;
++    sp.greedy = o.greedy;
++    sp.seed = o.seed;
++    sp.top_k = o.top_k;
++    sp.top_p = o.top_p;
++    sp.temperature = o.temperature;
++    if (sp.greedy || sp.temperature <= 0.0f) {
++        std::fprintf(stderr, "strata-exl3: sampling greedy\n");
++    } else {
++        std::fprintf(stderr, "strata-exl3: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
++                     (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
++                     (unsigned long long) sp.seed);
++    }
++
++    // R is both input and output: the new token's embedding replaces the old residual (pos 0 = session_zero).
++    auto put_input = [&](int64_t t, int64_t pos) -> bool {
++        if (!strata::core::embed_row(model.wt, g, t, d_emb, nullptr, err)) {
++            std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++            return false;
++        }
++        if (pos == 0) {
++            strata::core::session_zero(ss, g, d_emb, nullptr);
++        } else {
++            for (int64_t c = 0; c < g.hc; ++c)
++                if (cudaMemcpyAsync(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4,
++                                    cudaMemcpyDeviceToDevice) != cudaSuccess) {
++                    std::fprintf(stderr, "strata-exl3: the residual broadcast failed\n");
++                    return false;
++                }
++        }
++        return cudaDeviceSynchronize() == cudaSuccess;
++    };
++
++    std::vector<int64_t> produced;
++    int64_t tok = o.tokens[0];
++    const Clock::time_point t_start = Clock::now();
++    double ttft_ms = 0;
++
++    for (int64_t pos = 0;; ++pos) {
++        if (pos >= o.max_context) {
++            std::fprintf(stderr, "strata-exl3: ran out of context at position %lld\n", (long long) pos);
++            return 2;
++        }
++        if (!put_input(tok, pos)) return 1;
++        drive.cur_layer = 0;   // the pool callback increments per layer; it MUST restart at 0 every token
++        err.clear();
++        strata::core::doorbell_reset(db);
++        if (tgraph.captured) {
++            if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
++                                                 loop_scratch.y_miss, main_cs, err)) {
++                std::fprintf(stderr, "strata-exl3: %s\n", err.c_str());
++                return 1;
++            }
++        } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, /*hits=*/nullptr,
++                                               pool_user, /*overlap=*/true, main_cs, err, /*dump_layers=*/nullptr,
++                                               &loop_scratch)) {
++            std::fprintf(stderr, "strata-exl3: session_loop: %s\n", err.c_str());
++            return 1;
++        }
++        if (!strata::core::lm_head_mix(model.wt, g, ss.block, main_cs, err) ||
++            !head->run(ss.block.mixed, d_logits, main_cs, err)) {
++            std::fprintf(stderr, "strata-exl3: lm_head: %s\n", err.c_str());
++            return 1;
++        }
++        // A sticky async fault surfaces at the next synchronising call; checkpoint here so it reports HERE.
++        if (cudaDeviceSynchronize() != cudaSuccess) {
++            std::fprintf(stderr, "strata-exl3: the device faulted in lm_head at position %lld: %s\n",
++                         (long long) pos, cudaGetErrorString(cudaGetLastError()));
++            return 1;
++        }
++        if (cudaMemcpyAsync(logits.data(), d_logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost,
++                            (cudaStream_t) main_cs) != cudaSuccess ||
++            cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
++            std::fprintf(stderr, "strata-exl3: reading the logits back failed\n");
++            return 1;
++        }
++        int bad = 0;
++        for (float v : logits) if (!std::isfinite(v)) ++bad;
++        if (bad != 0) {
++            std::fprintf(stderr, "strata-exl3: %d of %lld logits are not finite at position %lld\n", bad,
++                         (long long) n_vocab, (long long) pos);
++            return 1;
++        }
++        int next = 0;
++        // The draw is Philox(seed, position): a seed gives the same text whether a token comes from this
++        // path or from a verify window at the same position.
++        sp.counter = (uint64_t) pos;
++        strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, main_cs);
++        if (cudaMemcpyAsync(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost,
++                            (cudaStream_t) main_cs) != cudaSuccess ||
++            cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
++            std::fprintf(stderr, "strata-exl3: reading the sampled token back failed: %s\n",
++                         cudaGetErrorString(cudaGetLastError()));
++            return 1;
++        }
++        if (next < 0 || next >= n_vocab) {
++            std::fprintf(stderr, "strata-exl3: the sampler returned %d, outside 0..%lld\n", (long long) (n_vocab - 1));
++            return 1;
++        }
++        // THE PREDICTION AT THE LAST PROMPT POSITION IS THE FIRST GENERATED TOKEN.
++        if (pos == n_prompt - 1)
++            ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
++        if (pos >= n_prompt - 1) produced.push_back(next);
++        if ((int64_t) produced.size() >= o.max_new) break;
++        if (o.stop_eos && pos >= n_prompt - 1 &&
++            std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
++        // Teacher forcing while the prompt lasts: the next input is the prompt's own token, not the guess.
++        tok = (pos + 1 < n_prompt) ? o.tokens[(size_t) (pos + 1)] : next;
++    }
++
++    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
++    // parity.py's ids_of() convention: one "key:" line on stdout - machine-readable AND the visible demo.
++    std::fputs("tokens:", stdout);
++    for (const int64_t id : produced) std::printf(" %lld", (long long) id);
++    std::fputs("\n", stdout);
++    std::fprintf(stderr,
++                 "strata-exl3: generated %zu tokens (prompt %lld) in %.0f ms; ttft %.0f ms; %.1f tok/s end-to-end\n",
++                 produced.size(), (long long) n_prompt, total_ms, ttft_ms,
++                 total_ms > 0 ? 1000.0 * (double) produced.size() / total_ms : 0.0);
++    return 0;
+ }
+\ No newline at end of file
+-- 
+2.56.1
+

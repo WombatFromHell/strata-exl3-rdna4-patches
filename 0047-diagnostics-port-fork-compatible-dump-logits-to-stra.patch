@@ -1,0 +1,83 @@
+From 164189b122f0f40183444280ba0155778fdfb4b8 Mon Sep 17 00:00:00 2001
+From: WombatFromHell <WombatFromHell@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:37:43 -0700
+Subject: [PATCH 047/118] diagnostics: port fork-compatible --dump-logits to
+ strata-exl3 + kl-noise harness (WIP vs fork-tip first-token KL floor)
+
+---
+ .pi/port/kl-noise.sh            | 132 ++++++++++++++++++++++++++++++++
+ engine/src/exl3/run/main.cpp    |  27 +++++++
+ engine/src/exl3/run/options.cpp |   3 +
+ 3 files changed, 162 insertions(+)
+ create mode 100644 .pi/port/kl-noise.sh
+
+diff --git a/engine/src/exl3/run/main.cpp b/engine/src/exl3/run/main.cpp
+index fae933c41..2460894ac 100644
+--- a/engine/src/exl3/run/main.cpp
++++ b/engine/src/exl3/run/main.cpp
+@@ -289,6 +289,21 @@ int main(int argc, char** argv) {
+     }
+     std::vector<float> logits((size_t) n_vocab);
+ 
++    // --dump-logits PATH: fork-compatible raw logits dump - an int32 {nv, nr} header followed by one
++    // fp32 row of n_vocab logits per processed position.  Rows are written as generated; the header is
++    // patched on close.  Diagnostic only (KL noise harness); the default path never opens this file.
++    std::ofstream logits_dump;
++    int64_t logits_rows = 0;
++    if (!o.dump_logits.empty()) {
++        logits_dump.open(o.dump_logits, std::ios::binary | std::ios::trunc);
++        if (!logits_dump) {
++            std::fprintf(stderr, "strata-exl3: cannot write %s\n", o.dump_logits.c_str());
++            return 1;
++        }
++        const int32_t placeholder[2] = {0, 0};
++        logits_dump.write((const char*)placeholder, sizeof(placeholder));
++    }
++
+     strata::core::PoolFn pool_fn = &drive_exl3_pool;   // cur_layer++ happens inside, once per layer
+     void* const pool_user = (void*) &drive;
+ 
+@@ -407,6 +422,10 @@ int main(int argc, char** argv) {
+                          (long long) n_vocab, (long long) pos);
+             return 1;
+         }
++        if (logits_dump.is_open()) {
++            logits_dump.write((const char*)logits.data(), (std::streamsize)n_vocab * sizeof(float));
++            ++logits_rows;
++        }
+         int next = 0;
+         // The draw is Philox(seed, position): a seed gives the same text whether a token comes from this
+         // path or from a verify window at the same position.
+@@ -443,6 +462,14 @@ int main(int argc, char** argv) {
+                  "strata-exl3: generated %zu tokens (prompt %lld) in %.0f ms; ttft %.0f ms; %.1f tok/s end-to-end\n",
+                  produced.size(), (long long) n_prompt, total_ms, ttft_ms,
+                  total_ms > 0 ? 1000.0 * (double) produced.size() / total_ms : 0.0);
++    if (logits_dump.is_open()) {
++        logits_dump.seekp(0);
++        const int32_t hdr[2] = {(int32_t)n_vocab, (int32_t)logits_rows};
++        logits_dump.write((const char*)hdr, sizeof(hdr));
++        logits_dump.close();
++        std::fprintf(stderr, "strata-exl3: dumped %lld logits rows (%lld vocab) to %s\n",
++                     (long long)logits_rows, (long long)n_vocab, o.dump_logits.c_str());
++    }
+     strata::core::doorbell_free(db);
+     return 0;
+ }
+\ No newline at end of file
+diff --git a/engine/src/exl3/run/options.cpp b/engine/src/exl3/run/options.cpp
+index aebcdddb5..97f0ae1b6 100644
+--- a/engine/src/exl3/run/options.cpp
++++ b/engine/src/exl3/run/options.cpp
+@@ -167,6 +167,9 @@ void parse_impl(int argc, const char* const* argv, Options& o) {
+         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
+         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
+         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
++        else if (a == "--no-capture") o.no_capture = true;           // VERBATIM, fork generate.cpp L2799
++        else if (a == "--sync-every-layer") o.sync_every_layer = true; // VERBATIM, fork L2801
++        else if (a == "--dump-logits") o.dump_logits = next("--dump-logits"); // fork-compatible raw logits dump (KL noise harness)
+         else {
+             // The fork's own rule (options-region.txt): an unknown flag is an ERROR, not a warning.
+             throw Fail("unknown argument: " + a);
+-- 
+2.56.1
+
