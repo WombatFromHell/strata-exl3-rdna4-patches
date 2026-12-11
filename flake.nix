@@ -13,6 +13,15 @@
     system = "x86_64-linux";
     pkgs = import inputs.nixpkgs {inherit system;};
 
+    # ROCm 10.2 (TheRock) for the pure-nix engines: one self-contained SDK per GPU set, built with
+    # our own pkgs (no follows -- therock pins its own nixpkgs). engines.nix builds against rock.sdk;
+    # exl3Engines below relinks it onto rock.runtime so binaries ship the 4.3 GB runtime, not sdk.
+    therock = inputs.therock-nixos;
+    rock = therock.lib.mkTheRock {
+      inherit pkgs;
+      gfx = ["gfx1200" "gfx1201"]; # matches engines.nix's default gpuTargets (rdna4 family)
+    };
+
     # The fork flake's env block, adapted to this tree's layout: ROCm comes from upstream's own
     # terminal/setup.py rocm_root() (the same signature the fork's root setup.py had) - a system
     # /opt/rocm 7 with hipcc + hipBLAS when present, else AMD's TheRock wheels in this checkout's
@@ -137,6 +146,12 @@
         cp -R base/. $out/
       '';
 
+    # Pure-nix EXL3 engines on TheRock ROCm 10.2: compile against rock.sdk, relink onto runtime.
+    exl3Engines = rock.relink (pkgs.callPackage ./engines.nix {
+      src = srcPkg;
+      inherit rock;
+    });
+
     # Runtime wrappers for the binaries strata-build produces in a checkout: ROCm/HIP env from
     # envSetup, build dir overridable (STRATA_EXL3_BUILD_DIR) for the qwen4 geometry. The
     # -wrapper suffix keeps them clear of the engines' canonical bin names when both closures
@@ -185,7 +200,7 @@
       ln -s ${srcPkg} $out/src
       ln -s ${(pkgs.symlinkJoin {
         name = "strata-exl3-bin";
-        paths = [apps.build engineTools (pkgs.callPackage ./engines.nix {src = srcPkg;}) cli];
+        paths = [apps.build engineTools exl3Engines cli];
       })}/bin $out/bin
     '';
   in {
@@ -193,19 +208,22 @@
       default = env;
       build = env;
       strata-src = srcPkg;
-      engines = pkgs.callPackage ./engines.nix {src = srcPkg;};
+      engines = exl3Engines;
       inherit cli;
     };
 
     # NixOS/home-manager consumers: nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
     # then, all three installable together without bin/ collisions:
     #   pkgs.strata-exl3         dev closure: bin/ wrappers + pure-nix engines + strata-cli + src/
-    #   pkgs.strata-exl3-engines pure-nix ELF engines, canonical bin names (gpuTargets
-    #                            overridable via .override { gpuTargets = [...]; })
+    #   pkgs.strata-exl3-engines pure-nix ELF engines, canonical bin names, built for the rock
+    #                            pin's GPU set (gfx1200+gfx1201; TheRock fixes it at eval time)
     #   pkgs.strata-exl3-cli     serve launcher on a nix python, no checkout
     overlays.default = final: prev: {
       strata-exl3 = env;
-      strata-exl3-engines = final.callPackage ./engines.nix {src = srcPkg;};
+      strata-exl3-engines = rock.relink (final.callPackage ./engines.nix {
+        src = srcPkg;
+        inherit rock;
+      });
       strata-exl3-cli = cli;
     };
     apps.${system} = {

@@ -1,31 +1,28 @@
 # Pure-nix build of the three EXL3 engines from this flake's own patched tree (flake output
 # `engines`, overlay attr `strata-exl3-engines`): real ELF binaries for RDNA4, no checkout, no
 # .venv, no network. The -DSTRATA_* defs mirror apps.build in flake.nix; the toolchain wiring
-# differs on purpose: that flow probes system/TheRock ROCm via terminal/setup.py, this one
-# consumes nixpkgs' split ROCm store paths. Never override rocmPackages: Hydra's cache carries
-# gfx1200/gfx1201 kernels and an override rebuilds Tensile locally for hours.
+# differs on purpose: that flow probes system ROCm via terminal/setup.py, this one builds against
+# TheRock's self-contained ROCm 10.2 SDK (rock.sdk) and flake.nix relinks it onto rock.runtime, so
+# the binaries link the runtime, not the build prefix.
 {
   lib,
   stdenv,
   cmake,
   ninja,
-  rocmPackages,
+  patchelf,
+  rock, # therock.lib.mkTheRock result; rock.sdk is the build-against SDK prefix
   src,
   gpuTargets ? ["gfx1200" "gfx1201"],
 }: let
-  inherit (rocmPackages) clr hipblas rocblas hipblaslt;
-  hipblasCommon = rocmPackages.hipblas-common;
-  deviceLibs = rocmPackages.rocm-device-libs;
-  blasPkgs = [hipblasCommon hipblas rocblas hipblaslt];
+  inherit (rock) sdk;
 
-  # hipblas.h includes <hipblas-common/...>, which lives in its own store path. Spell out every
-  # BLAS include dir: nixpkgs' split ROCm has no single --rocm-path tree to find them.
+  # One SDK tree replaces nixpkgs' split ROCm: hipcc, headers and the BLAS libs all live under
+  # ${sdk}, so no per-package -I flags and a single --rocm-path. flake.nix relinks onto rock.runtime.
   hipFlagString = builtins.concatStringsSep " " [
-    # ROCm 7.x renamed the HIP compiler: clr-7.2.4 ships bin/amdclang++, not bin/clang++.
-    "-DCMAKE_HIP_COMPILER=${clr}/bin/amdclang++"
-    "-DCMAKE_HIP_COMPILER_ROCM_ROOT=${clr}"
-    "-DCMAKE_PREFIX_PATH='${builtins.concatStringsSep ";" ([clr] ++ blasPkgs)}'"
-    "-DCMAKE_HIP_FLAGS='--rocm-path=${clr} --rocm-device-lib-path=${deviceLibs}/amdgcn/bitcode${builtins.concatStringsSep "" (map (p: " -I${p}/include") blasPkgs)}'"
+    "-DCMAKE_HIP_COMPILER=${sdk}/lib/llvm/bin/clang++"
+    "-DCMAKE_HIP_COMPILER_ROCM_ROOT=${sdk}"
+    "-DCMAKE_PREFIX_PATH=${sdk}"
+    "-DCMAKE_HIP_FLAGS='--rocm-path=${sdk} --rocm-device-lib-path=${sdk}/lib/llvm/amdgcn/bitcode'"
   ];
   commonDefs = builtins.concatStringsSep " " [
     "-DCMAKE_BUILD_TYPE=Release"
@@ -44,15 +41,14 @@ in
       version = "unstable";
       inherit src; # flat tree, no sourceRoot
 
-      nativeBuildInputs = [cmake ninja clr deviceLibs];
-      buildInputs = [clr] ++ blasPkgs;
+      nativeBuildInputs = [cmake ninja patchelf];
 
       env = {
         HIP_PLATFORM = "amd";
         HIP_COMPILER = "clang";
         HIP_RUNTIME = "rocclr";
-        ROCM_PATH = "${clr}";
-        HIP_PATH = "${clr}";
+        ROCM_PATH = "${sdk}";
+        HIP_PATH = "${sdk}";
       };
 
       dontUseCmakeConfigure = true;
@@ -89,6 +85,18 @@ in
         ln -s $src $out/src
         runHook postInstall
       '';
+
+      # Bake the TheRock runtime onto RUNPATH so the engines find libhipblas/rocblas/hipblaslt/
+      # amdhip64 at runtime with no LD_LIBRARY_PATH. relink and hook only rewrite rpaths that
+      # already name a ROCm; we build against rock.sdk with none recorded, so add it here.
+      # installCheck (doInstallCheck below) runs after fixup, so its loader trace sees this.
+      postFixup = ''
+        for bin in strata strata-exl3 strata-exl3-qwen4 strata-qwen4; do
+          patchelf --add-rpath ${rock.runtime}/lib "$out/bin/$bin"
+        done
+      '';
+
+      doInstallCheck = true;
 
       # Never execute the engines here: they probe the card before parsing options, so even
       # --help segfaults (rc 139) in a device-less sandbox. Prove ELF + library resolution via

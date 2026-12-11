@@ -66,5 +66,12 @@ unpack = "tarball"
 url = "github:Niko1221/Strata?rev=3c18849d1ec6a9d737c05a691b0f339f502da6e5"
 type = "fetch"
 
+# ROCm 10.2 (TheRock) for the pure-nix engine build: packages.x86_64-linux.sdk-rdna4 is the
+# gfx1200+gfx1201 build-against farm. Plain pin, no follows -- therock builds with its own nixpkgs.
+[inputs.therock-nixos]
+url = "github:lithinnon/therock-nixos"
+type = "flake"
+frozen = "2b58843114047c298284b21a738a7dcdf6317851"
+
 [tack]
 recomposable = true
