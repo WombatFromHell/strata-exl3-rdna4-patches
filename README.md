@@ -41,9 +41,12 @@ commit (fetch pin; see [apply.sh](#applysh-target-repo-dir)).
 
     result/src   the patched Strata repo: the pinned base with the whole series applied by
                  apply.sh (git am -3) inside the derivation, .git history included
-    result/bin   strata-build plus -wrapper-suffixed launchers for strata, strata-exl3 and the
-                 five exl3 test binaries (ROCm/HIP env baked in; STRATA_EXL3_BUILD_DIR picks
-                 the build dir)
+    result/bin   strata-build, the -wrapper-suffixed checkout launchers for strata, strata-exl3
+                 and the five exl3 test binaries (ROCm/HIP env baked in; STRATA_EXL3_BUILD_DIR
+                 picks the build dir; with no checkout build present they fall back to the
+                 pure-nix ELFs beside them), the pure-nix engine ELFs strata, strata-exl3 and
+                 strata-exl3-qwen4, and the strata-cli frontend -- one build step carries the
+                 whole runtime
 
 `packages.strata-src` exposes just the patched tree for consumers (e.g. a NixOS system flake).
 The wrappers run whatever a build produced in a checkout: `nix run <this-repo>#build` from an
@@ -69,7 +72,8 @@ path) and use:
   a real card is the acceptance test. `gpuTargets` is overridable via `.override`.
 - `packages.<system>.cli` (`strata-cli`) -- the `strata serve` UX without a checkout: the tree's
   launcher on a nix python carrying its preflight deps.
-- `packages.<system>.build` (alias `default`) -- the closure above: `src/` plus `bin/` wrappers.
+- `packages.<system>.build` (alias `default`) -- the closure above: `src/` plus `bin/` wrappers,
+  the pure-nix engines and the `strata-cli` frontend, one closure and one build step.
 - `apps.<system>`: `build` (or `default`) runs the runtime builder in whatever checkout you
   invoke it from; `style` is the lint gate (statix + alejandra + shfmt + shellcheck).
 - `devShells.<system>.default` -- `nix develop` exports the engine runtime env (ROCm libs, HIP
@@ -78,7 +82,7 @@ path) and use:
 NixOS/home-manager consumers can use the overlay instead of wiring packages by hand:
 
     nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
-    # -> pkgs.strata-exl3         dev closure (bin/ -wrapper launchers + src/)
+    # -> pkgs.strata-exl3         dev closure (bin/ wrappers + pure-nix engines + src/)
     # -> pkgs.strata-exl3-engines pure-nix ELF engines, canonical bin names
     # -> pkgs.strata-exl3-cli     serve launcher on a nix python
 

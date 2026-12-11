@@ -25,7 +25,7 @@ index fe9660072..15ee18ca5 100644
  
  namespace {
  
-@@ -76,6 +82,98 @@ int main(int argc, char** argv) {
+@@ -76,6 +82,102 @@ int main(int argc, char** argv) {
      std::fprintf(stderr, "strata-exl3: EXL3 %s: %zu roles, %.1f MiB linears, %.1f MiB staged, in %.1f s\n",
                   o.exl3_dir.c_str(), model.wt.all().size(), (double) model.pack->exl3_bytes() / (1 << 20),
                   (double) model.pack->arena_bytes() / (1 << 20), secs);
@@ -60,9 +60,13 @@ index fe9660072..15ee18ca5 100644
 +        exl3_ram = (size_t) std::max(0, mib) << 20;
 +    }
 +
-+    // shortcut: the fork's reserve_for() also holds session-state, MTP-head and prefill bytes; this
-+    // runner has none of those yet - extend when 2.1d-4's run loop allocates them.
-+    const size_t reserve = ((size_t) std::max<int64_t>(512, o.vram_reserve_mib)) << 20;
++    // The fork's reserve_for() also holds session-state, MTP-head and prefill bytes; this runner
++    // allocates the session state and (under --serve) the graph capture AFTER the stream sizes
++    // itself from free VRAM, so hold those back here or the session starves on 16 GiB cards.
++    // The runner allocates neither an MTP head nor prefill buffers; those fork terms stay out.
++    const size_t reserve = (((size_t) std::max<int64_t>(512, o.vram_reserve_mib)) << 20)
++        + strata::core::session_bytes(g, o.max_context, g.n_expert_used, 0, /*hi0=*/-1)
++        + (o.serve ? (384ull << 20) : 0);
 +
 +    auto exl3_stream = std::make_unique<strata::kernels::Exl3ExpertStream>(
 +        o.exl3_dir, (int) g.n_embd, (int) g.n_layers, exl3_slots, nullptr, exl3_ram, reserve,

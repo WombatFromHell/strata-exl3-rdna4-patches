@@ -60,7 +60,10 @@ in
       configurePhase = ''
         runHook preConfigure
         cmake -G Ninja -S engine -B build-exl3-hip ${commonDefs} ${hipFlagString}
-        cmake -G Ninja -S engine -B build-qwen4-exl3-hip ${commonDefs} -DSTRATA_EXL3_QWEN4_35B=ON ${hipFlagString}
+        # STRATA_EXL3_QWEN4_35B is a source macro only; the compiled shape (40 layers / 2048 wide) comes from
+        # STRATA_GEOMETRY=q4_lite -- without it kCompiledGeometry defaults to flash_next (48 layers) and the loader
+        # reads past the 40-layer pack ("missing tensor ...layers.40..."). It also compiles in the qwen4 speed paths.
+        cmake -G Ninja -S engine -B build-qwen4-exl3-hip ${commonDefs} -DSTRATA_EXL3_QWEN4_35B=ON -DSTRATA_GEOMETRY=q4_lite ${hipFlagString}
         runHook postConfigure
       '';
 

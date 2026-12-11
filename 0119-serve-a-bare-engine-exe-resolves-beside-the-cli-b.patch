@@ -1,0 +1,84 @@
+From 9c8756a69da10b3f355c567d9c3ec2867145d36c Mon Sep 17 00:00:00 2001
+From: pig <pig@local>
+Date: Thu, 10 Dec 2026 20:15:03 -0700
+Subject: [PATCH] serve: a bare engine exe resolves beside the strata-cli bin
+ dir
+
+---
+ terminal/serve/server.py                      |  4 +++-
+ terminal/strata_control/engine_component.py   | 11 +++++++++
+ .../tests/terminal/test_engine_exe_beside.py  | 24 +++++++++++++++++++
+ 3 files changed, 38 insertions(+), 1 deletion(-)
+ create mode 100644 terminal/tests/terminal/test_engine_exe_beside.py
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index b04f54a..22e589a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -10217,7 +10217,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
+             exe = _component_exe(cfg["exe"], cfg)
+         else:
+-            exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
++            exe = engine_component.beside_cli_bin(cfg["exe"])          # a bare name beside the strata-cli entry (STRATA_CLI_BINDIR): the closure carries the engine ELFs, so a config need not spell the store path
++            if exe is None:
++                exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+         if qwen4_kind.is_qwen4(cfg):                    # a Qwen4 .strata build while the strata-q4-lite engine has no server mode: one plain sentence, not the engine's exit 2
+             blocked = qwen4_kind.serve_blocked(cfg, exe)
+             if blocked:
+diff --git a/terminal/strata_control/engine_component.py b/terminal/strata_control/engine_component.py
+index be3f7ef..92fd132 100644
+--- a/terminal/strata_control/engine_component.py
++++ b/terminal/strata_control/engine_component.py
+@@ -1405,6 +1405,17 @@ REFERENCE_PREFIX = "component:"
+ def is_reference(value: object) -> bool:
+     return isinstance(value, str) and value.startswith(REFERENCE_PREFIX)
+ 
++#: A run config can also name its engine with a bare name ("strata-exl3-qwen4", no path separator): the strata-cli
++#: launcher exports STRATA_CLI_BINDIR -- the bin/ dir its own entry lives in, the closure that carries the engine
++#: ELFs beside it. beside_cli_bin() is the absolute path of that engine there, or None: no name, a path or a
++#: reference, no launcher marker, or no executable file there -- the start then keeps its own resolution.
++def beside_cli_bin(exe: object) -> str | None:
++    if not isinstance(exe, str) or not exe or "/" in exe or "\\" in exe or is_reference(exe):
++        return None
++    bindir = os.environ.get("STRATA_CLI_BINDIR") or ""
++    candidate = os.path.join(bindir, exe) if bindir else ""
++    return candidate if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
++
+ 
+ #: A shape's component can hold more than one program (strata-q4-lite: `strata` for the GGUF build, `strata-q4-lite` for the .strata builds). A run config names the one it wants after the
+ #: component: "component:strata-q4-lite/strata-q4-lite". Without the suffix the reference is the component's own program (the manifest's exe), exactly as before.
+diff --git a/terminal/tests/terminal/test_engine_exe_beside.py b/terminal/tests/terminal/test_engine_exe_beside.py
+new file mode 100644
+index 0000000..540ca3e
+--- /dev/null
++++ b/terminal/tests/terminal/test_engine_exe_beside.py
+@@ -0,0 +1,24 @@
++"""A run config's bare engine name ("strata-exl3-qwen4", no path separator) resolves to the engine beside the
++strata-cli entry point -- $STRATA_CLI_BINDIR, the bin/ dir the launcher exports. A path, a component reference or
++no launcher marker stays unresolved, and the start keeps its own resolution (the config's cwd); PATH stays out."""
++import os
++
++from strata_control import engine_component
++
++
++def test_a_bare_name_resolves_beside_the_cli_bin(tmp_path, monkeypatch):
++    engine = tmp_path / "strata-exl3-qwen4"
++    engine.write_text("#!/bin/sh\nexit 0\n")
++    os.chmod(engine, 0o755)
++    monkeypatch.setenv("STRATA_CLI_BINDIR", str(tmp_path))
++    assert engine_component.beside_cli_bin("strata-exl3-qwen4") == str(engine)
++
++
++def test_paths_references_and_a_missing_file_stay_unresolved(tmp_path, monkeypatch):
++    monkeypatch.setenv("STRATA_CLI_BINDIR", str(tmp_path))
++    assert engine_component.beside_cli_bin("/nix/store/abc/bin/strata-exl3-qwen4") is None  # already a path
++    assert engine_component.beside_cli_bin("component:strata-engine") is None                # a component reference
++    assert engine_component.beside_cli_bin("engine/strata") is None                          # a relative path, not a bare name
++    assert engine_component.beside_cli_bin("strata-exl3-qwen4") is None                      # nothing beside the launcher
++    monkeypatch.delenv("STRATA_CLI_BINDIR")
++    assert engine_component.beside_cli_bin("strata-exl3-qwen4") is None                      # no launcher marker at all
+\ No newline at end of file
+-- 
+2.56.1
+

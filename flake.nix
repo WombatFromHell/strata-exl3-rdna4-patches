@@ -105,6 +105,18 @@
       };
     };
 
+    # apply.sh plus exactly the top-level series it applies: a README or flake.nix edit must
+    # not invalidate srcPkg -- that cascades into a full engines rebuild.
+    applySrc = pkgs.lib.cleanSourceWith {
+      src = self;
+      filter = path: type: let
+        name = builtins.baseNameOf path;
+      in
+        name
+        == "apply.sh"
+        || (builtins.dirOf path == toString self && pkgs.lib.hasSuffix ".patch" name);
+    };
+
     # Patched Strata tree: the tack-pinned upstream base with this repo's series applied by
     # apply.sh (git am -3) -- the same step a downstream checkout runs. Read-only store tree:
     # builds happen in a writable checkout, not here.
@@ -119,7 +131,7 @@
         export GIT_AUTHOR_NAME=nix GIT_AUTHOR_EMAIL=nix@invalid
         export GIT_COMMITTER_NAME=nix GIT_COMMITTER_EMAIL=nix@invalid
         git -C base commit -qm "upstream base 3c18849d1 (tack pin)"
-        bash ${self}/apply.sh "$PWD/base"
+        bash ${applySrc}/apply.sh "$PWD/base"
         # cp, not mv: git leaves transient maintenance locks that make mv fail on removal.
         mkdir $out
         cp -R base/. $out/
@@ -135,12 +147,15 @@
         pkgs.writeShellScriptBin "${tool}-wrapper" ''
           ${envSetup}
           buildDir="''${STRATA_EXL3_BUILD_DIR:-build-exl3-hip}"
-          if [ ! -x "$PWD/$buildDir/${tool}" ]; then
-            echo "${tool}: not built yet -- run 'nix run .#build' from a checkout first" >&2
-            exit 1
+          if [ -x "$PWD/$buildDir/${tool}" ]; then
+            strata_rocm || echo "warning: no ROCm on this PC; ${tool} may find no devices" >&2
+            exec "$PWD/$buildDir/${tool}" "$@"
           fi
-          strata_rocm || echo "warning: no ROCm on this PC; ${tool} may find no devices" >&2
-          exec "$PWD/$buildDir/${tool}" "$@"
+          # No checkout build here: the pure-nix ELF beside this wrapper (self-contained ROCm) answers instead.
+          binDir=$(dirname "$0")
+          if [ -x "$binDir/${tool}" ]; then exec "$binDir/${tool}" "$@"; fi
+          echo "${tool}: no $PWD/$buildDir/${tool} and no pure-nix build beside this wrapper -- run the build app from an applied checkout (nix run <flake>#build)" >&2
+          exit 1
         '') ["strata" "strata-exl3" "exl3_parity" "exl3_route_plan_test" "exl3_band8_store_test" "exl3_gemv_parity" "exl3_gpu_parity"];
     };
 
@@ -155,18 +170,22 @@
       runtimeInputs = [pkgs.coreutils];
       text = ''
         export STRATA_PYTHON="${py}/bin/python3"
+        # The bin/ this entry lives in is the closure that carries the engine ELFs: serve reads it to resolve a bare exe name (patch 0119)
+        cliBindir=$(cd "$(dirname "$0")" && pwd)
+        export STRATA_CLI_BINDIR="$cliBindir"
         exec ${srcPkg}/terminal/bin/strata "$@"
       '';
     };
 
     # One closure for consumers and `nix build`: result/src = the patched repo, result/bin =
-    # strata-build plus the engine wrappers.
+    # strata-build, the checkout wrappers, the pure-nix engine ELFs and the strata-cli frontend --
+    # one build step.
     env = pkgs.runCommand "strata-exl3" {} ''
       mkdir $out
       ln -s ${srcPkg} $out/src
       ln -s ${(pkgs.symlinkJoin {
         name = "strata-exl3-bin";
-        paths = [apps.build engineTools];
+        paths = [apps.build engineTools (pkgs.callPackage ./engines.nix {src = srcPkg;}) cli];
       })}/bin $out/bin
     '';
   in {
@@ -180,7 +199,7 @@
 
     # NixOS/home-manager consumers: nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
     # then, all three installable together without bin/ collisions:
-    #   pkgs.strata-exl3         dev closure: bin/ -wrapper launchers + src/
+    #   pkgs.strata-exl3         dev closure: bin/ wrappers + pure-nix engines + strata-cli + src/
     #   pkgs.strata-exl3-engines pure-nix ELF engines, canonical bin names (gpuTargets
     #                            overridable via .override { gpuTargets = [...]; })
     #   pkgs.strata-exl3-cli     serve launcher on a nix python, no checkout
