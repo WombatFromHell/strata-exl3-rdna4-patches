@@ -72,7 +72,7 @@ in
       buildPhase = ''
         runHook preBuild
         cmake --build build-exl3-hip -j $NPOS --target strata strata-exl3
-        cmake --build build-qwen4-exl3-hip -j $NPOS --target strata-exl3
+        cmake --build build-qwen4-exl3-hip -j $NPOS --target strata strata-exl3
         runHook postBuild
       '';
 
@@ -82,6 +82,9 @@ in
         install -Dm755 build-exl3-hip/strata $out/bin/strata
         install -Dm755 build-exl3-hip/strata-exl3 $out/bin/strata-exl3
         install -Dm755 build-qwen4-exl3-hip/strata-exl3 $out/bin/strata-exl3-qwen4
+        # q4_lite-shaped main engine: the GGUF serve configs (.pi/qwen4-35b-a3b-gguf_local.json) need the
+        # 2048/40 shape; the flash_next strata above refuses the 40-layer model at load (geometry_unsupported).
+        install -Dm755 build-qwen4-exl3-hip/strata $out/bin/strata-qwen4
         # symlink, not copy: consumers reach terminal/bin/strata and the tests through it.
         ln -s $src $out/src
         runHook postInstall
@@ -92,7 +95,7 @@ in
       # the loader trace instead, and that src/ is OUR patched tree via the series marker.
       installCheckPhase = ''
         runHook preInstallCheck
-        for bin in strata strata-exl3 strata-exl3-qwen4; do
+        for bin in strata strata-exl3 strata-exl3-qwen4 strata-qwen4; do
           if [ "$(head -c 4 "$out/bin/$bin" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
             echo "$bin: not an ELF binary" >&2
             exit 1

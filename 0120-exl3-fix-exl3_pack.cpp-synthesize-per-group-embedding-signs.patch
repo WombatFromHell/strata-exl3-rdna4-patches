@@ -1,0 +1,75 @@
+From 982e2d8c4761e8e90887ba3318a8bfc5c1cee3f7 Mon Sep 17 00:00:00 2001
+From: pig <pig@local>
+Date: Thu, 10 Dec 2026 21:50:00 -0700
+Subject: [PATCH] exl3: fix(exl3_pack): synthesize per-group embedding signs +
+ STRATA_EXL3_DUMP_EMBED dump hook
+
+Port of the fork's 82ac51ad6. The trellis embedding synthesis indexed one shared
+256-entry sign buffer for every group, so the synthesized BF16 embedding of a
+turboderp export (Qwen4-35B-A3B) carried group-0 signs on ALL groups: measured as
+garbage generation on the patchset build while the fork build generated correctly
+on the same tokens (PLE table itself opens and reads fine). Adds the fork's
+STRATA_EXL3_DUMP_EMBED=<path> hook for the numpy oracle diff.
+
+---
+ engine/src/artifact/exl3_pack.cpp | 24 +++++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+--- a/engine/src/artifact/exl3_pack.cpp
++++ b/engine/src/artifact/exl3_pack.cpp
+@@ -247,9 +247,9 @@
+         std::vector<uint16_t> lut(1u << 16);
+         strata::kernels::cpu::exl3_codebook_lut(strata::kernels::cpu::Exl3Codebook::Mul1, lut.data());
+         const uint16_t* signs_bits = (const uint16_t*) sp;
+-        std::vector<float> sg(256);
++        std::vector<float> sg((size_t) groups * 256);   // per-group signs; indexing by g is the fix
+         for (int64_t g = 0; g < groups; ++g)
+-            for (int i = 0; i < 256; ++i) sg[i] = f16_to_f32(signs_bits[g * 256 + i]);
++            for (int i = 0; i < 256; ++i) sg[(size_t) g * 256 + i] = f16_to_f32(signs_bits[g * 256 + i]);
+ 
+         std::vector<float> out((size_t) vocab * groups * 256);
+         std::vector<float> ring(256);
+@@ -266,7 +266,7 @@
+                             ring[b0 + t] = a + bq; ring[b0 + h + t] = a - bq;
+                         }
+                 float* dst = out.data() + ((size_t) v * groups + g) * 256;
+-                for (int i = 0; i < 256; ++i) dst[i] = ring[i] * (sg[i] * 0.0625f);   // 256**-0.5
++                for (int i = 0; i < 256; ++i) dst[i] = ring[i] * (sg[(size_t) g * 256 + i] * 0.0625f);   // 256**-0.5
+             }
+         }
+         std::vector<uint16_t>& bits = synth_bf16_[base + ".weight"];
+@@ -278,6 +278,23 @@
+         meta.shape = {vocab, groups * 256};
+     }
+ 
++    // STRATA_EXL3_DUMP_EMBED=<path>: write the synthesized embedding bits (int64 vocab, int64 hidden,
++    // then BF16 bits) for a diff against the numpy oracle (.pi/port/embed_diff.py is the regression check).
++    void dump_synth(const char* path) {
++        const std::string key = "model.language_model.embed_tokens.weight";
++        auto it = synth_bf16_.find(key);
++        if (it == synth_bf16_.end()) { std::fprintf(stderr, "dump-embed: nothing synthesized\n"); return; }
++        const StTensor& meta = synth_meta_.at(key);
++        std::FILE* f = std::fopen(path, "wb");
++        if (!f) { std::fprintf(stderr, "dump-embed: cannot open %s\n", path); return; }
++        std::fwrite(&meta.shape[0], sizeof(int64_t), 1, f);
++        std::fwrite(&meta.shape[1], sizeof(int64_t), 1, f);
++        std::fwrite(it->second.data(), sizeof(uint16_t), it->second.size(), f);
++        std::fclose(f);
++        std::fprintf(stderr, "dump-embed: %lld x %lld bf16 -> %s\n",
++                     (long long) meta.shape[0], (long long) meta.shape[1], path);
++    }
++
+     const uint8_t* raw_data(const std::string& name, const StTensor** shape_out) {
+         auto syn = synth_bf16_.find(name);
+         if (syn != synth_bf16_.end()) {           // WIP extension: a decoded trellis embedding
+@@ -665,6 +682,7 @@
+     Impl& im = *impl_;
+     try {
+         im.synthesize_trellis_embedding();   // WIP extension: turboderp trellis embedding -> BF16 side tensor
++        if (const char* dump = std::getenv("STRATA_EXL3_DUMP_EMBED")) im.dump_synth(dump);
+         // WIP port wiring seam (the one deviation from the fork-identical copy): upstream's ModelGeometry
+         // member defaults are Flash-Next's 2560/48; this build compiles for kCompiledGeometry of the shape
+         // selected at configure time (-DSTRATA_GEOMETRY=q4_lite -> Qwen4-35B-A3B's G1 2048/40, which is what
+-- 
+2.51.0
+
