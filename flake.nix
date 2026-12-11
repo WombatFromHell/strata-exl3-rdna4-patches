@@ -212,6 +212,27 @@
       inherit cli;
     };
 
+    # Consumer helper for downstream flake modules (e.g. hm-strata) that compile the engines on
+    # their own nixpkgs for their own GPU set. TheRock is wired here -- SDK to build against, and
+    # engines.nix's postFixup bakes the runtime onto RUNPATH -- so callers need no therock pin of
+    # their own. Returned unrelinked (not rock.relink'd) so its configurePhase carries gpuTargets,
+    # which hm-strata's test asserts on.
+    lib = {
+      mkEngines = {
+        pkgs,
+        gpuTargets ? ["gfx1200" "gfx1201"],
+      }: let
+        rock = therock.lib.mkTheRock {
+          inherit pkgs;
+          gfx = gpuTargets;
+        };
+      in
+        pkgs.callPackage ./engines.nix {
+          src = srcPkg;
+          inherit rock gpuTargets;
+        };
+    };
+
     # NixOS/home-manager consumers: nixpkgs.overlays = [ inputs.strata-exl3.overlays.default ];
     # then, all three installable together without bin/ collisions:
     #   pkgs.strata-exl3         dev closure: bin/ wrappers + pure-nix engines + strata-cli + src/
