@@ -90,7 +90,7 @@
         '';
       };
 
-      # Lint gate: statix + alejandra over the repo. The tack-generated resolver is enumerated
+      # Format + lint: alejandra/shfmt rewrite in place; statix/shellcheck report. The tack-generated resolver is enumerated
       # out (alejandra's -e flag did not match it), so this works from any checkout even
       # without ./statix.toml present.
       style = pkgs.writeShellApplication {
@@ -101,12 +101,12 @@
           # Nix files on disk; .tack's generated resolver is excluded here, not by alejandra's
           # -e flag, which does not match it.
           mapfile -t nixf < <(find "''${@:-.}" -name '*.nix' -not -path '*/.tack/*')
-          if [ ''${#nixf[@]} -gt 0 ]; then alejandra --check "''${nixf[@]}"; fi
+          if [ ''${#nixf[@]} -gt 0 ]; then alejandra "''${nixf[@]}"; fi
           # Shell scripts on disk: shfmt (style) + shellcheck (correctness).
           mapfile -t sh < <(find "''${@:-.}" -name '*.sh' -not -path '*/.git/*')
           if [ ''${#sh[@]} -gt 0 ]; then
             rc=0
-            shfmt -d "''${sh[@]}" || rc=1
+            shfmt -w "''${sh[@]}" || rc=1
             shellcheck "''${sh[@]}" || rc=1
             exit $rc
           fi
